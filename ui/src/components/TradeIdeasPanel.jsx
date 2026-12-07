@@ -82,12 +82,25 @@ export default function TradeIdeasPanel({
 
         {ideas.map((idea) => {
           const isTriggered = idea.status === 'TRIGGERED'
+          const isSetup = idea.status === 'SETUP'
+          const isWeakVol = idea.status === 'WEAK_VOL'
           const isBear = idea.option_type === 'PE'
           const badgeClass = isTriggered
             ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+            : isSetup
+            ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+            : isWeakVol
+            ? 'bg-orange-500/15 text-orange-300 border-orange-500/40'
             : idea.status === 'WAITING' || idea.status === 'WATCH'
             ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
             : 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+          const tm = idea.time_machine
+          const tmClass =
+            tm?.verdict === 'STRONG_EDGE'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+              : tm?.verdict === 'LOW_ODDS'
+              ? 'border-red-500/35 bg-red-500/10 text-red-300'
+              : 'border-[#1E2636] bg-[#121722] text-slate-300'
           const draft = ltpDrafts[idea.id] ?? ''
 
           return (
@@ -124,6 +137,30 @@ export default function TradeIdeasPanel({
                         {idea.source}
                       </span>
                     )}
+                    {idea.vol_flag && idea.vol_flag !== 'WAIT' && (
+                      <span
+                        title={idea.vol_label || ''}
+                        className={`px-1.5 py-0.5 text-[9px] font-semibold rounded border ${
+                          idea.vol_confirmed
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-orange-500/15 text-orange-300 border-orange-500/40'
+                        }`}
+                      >
+                        {idea.vol_confirmed ? 'Vol/Momentum OK' : 'Weak Vol'}
+                      </span>
+                    )}
+                    {idea.mode === 'equity' &&
+                      (idea.setups || [])
+                        .filter((s) => s !== 'orb_watch')
+                        .slice(0, 2)
+                        .map((s) => (
+                          <span
+                            key={s}
+                            className="px-1.5 py-0.5 text-[9px] font-medium uppercase rounded border border-sky-500/30 bg-sky-500/10 text-sky-300"
+                          >
+                            {s.replace(/_/g, ' ')}
+                          </span>
+                        ))}
                   </div>
                   <button
                     onClick={() => onSelectSymbolForChart(idea.symbol)}
@@ -196,6 +233,24 @@ export default function TradeIdeasPanel({
                 )}
               </div>
 
+              {/* 60-Day Time Machine Odds & Edge Strip */}
+              {tm && tm.available && (
+                <div
+                  title={
+                    tm.history
+                      ? `${tm.basis} • ${tm.replays} Monte Carlo runs • 60d History: ${tm.history.triggered}/${tm.history.sessions} triggered (${tm.history.win_rate}% green, Avg R ${tm.history.avg_R >= 0 ? '+' : ''}${tm.history.avg_R})`
+                      : `${tm.basis} • ${tm.replays} Monte Carlo runs`
+                  }
+                  className={`mt-2 flex items-center justify-between gap-1.5 rounded border px-2 py-1 text-[10px] font-mono-num ${tmClass}`}
+                >
+                  <span>
+                    Win: <strong>{tm.p_target}%</strong> | Stop: <strong>{tm.p_stop}%</strong> | Avg R:{' '}
+                    <strong>{tm.avg_R >= 0 ? '+' : ''}{tm.avg_R}</strong>
+                  </span>
+                  <span className="font-sans font-bold tracking-wide text-[9px]">{tm.verdict_label}</span>
+                </div>
+              )}
+
               {/* Inline Real LTP Sync for Options */}
               {idea.mode === 'options' && (
                 <div className="mt-2 pt-2 border-t border-[#1E2636]/70 flex items-center gap-1.5">
@@ -224,7 +279,7 @@ export default function TradeIdeasPanel({
                     <Check className="h-2.5 w-2.5" />
                     Sync LTP
                   </button>
-                  {!idea.is_estimated && idea.source === 'LIVE LTP' && (
+                  {!idea.is_estimated && (idea.source === 'LIVE LTP' || idea.source === 'MANUAL_LTP') && (
                     <button
                       type="button"
                       title="Reset synced LTP back to automatic NSE / EST (BS)"

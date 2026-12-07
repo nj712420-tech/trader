@@ -8,6 +8,7 @@ Connects the React/Vite trading terminal directly to:
   - /home/dtp202505-u03/nse_trading/trader/config.json
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
 import datetime
 import json
@@ -34,12 +35,22 @@ load_dotenv(os.path.join(WORKSPACE, ".env"), override=False)
 
 import nse_nifty_options as nno  # noqa: E402
 import nse_paper_trader as npt   # noqa: E402
+import nse_signal_filters as nsf # noqa: E402
+import nse_timemachine as ntm    # noqa: E402
 from angel_feed import get_angel_feed  # noqa: E402
 
 WATCHLIST_PATH = os.path.join(WORKSPACE, "trader", "watchlist.json")
-EQUITY_FALLBACK_SYMBOLS = [
-    "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS"
+UNIVERSE_PATH = os.path.join(WORKSPACE, "trader", "universe.txt")
+NIFTY50_LEADERS = [
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "BHARTIARTL.NS",
+    "SBIN.NS", "LT.NS", "ITC.NS", "AXISBANK.NS", "KOTAKBANK.NS", "BAJFINANCE.NS",
+    "HINDUNILVR.NS", "MARUTI.NS", "M&M.NS", "SUNPHARMA.NS", "TITAN.NS", "ULTRACEMCO.NS",
+    "NTPC.NS", "POWERGRID.NS", "ONGC.NS", "COALINDIA.NS", "TATASTEEL.NS", "JSWSTEEL.NS",
+    "HINDALCO.NS", "ADANIENT.NS", "ADANIPORTS.NS", "ASIANPAINT.NS", "HCLTECH.NS", "WIPRO.NS",
+    "TECHM.NS", "TATAMOTORS.NS", "BAJAJFINSV.NS", "BEL.NS", "HAL.NS", "BHEL.NS",
+    "BANKINDIA.NS", "BANKBARODA.NS", "PNB.NS", "CANBK.NS", "TRENT.NS", "INDUSINDBK.NS",
 ]
+EQUITY_FALLBACK_SYMBOLS = NIFTY50_LEADERS[:10]
 
 # Short TTL caches to keep 2s live-tick polling snappy
 _IDEAS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -751,14 +762,60 @@ def _make_option_idea(
     lot_size: int,
     cfg: Dict[str, Any],
     rationale: str,
+    momentum: Optional[Dict[str, Any]] = None,
+    settle_info: Optional[Dict[str, Any]] = None,
+    spot_stop_info: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     strike = nno.select_strike(spot_ref, opt_type, mode=strike_mode)
     quote = _resolve_option_quote(spot_ref, strike, opt_type)
-    spot_move_sl = abs(spot_ref - spot_sl) if spot_sl else abs(spot_ref * 0.002)
+
+    min_spot_move = spot_ref * (nsf.MIN_RISK_PCT / 100.0)
+    raw_move_ormid = abs(spot_ref - spot_sl) if spot_sl else abs(spot_ref * 0.002)
+    spot_move_sl = max(raw_move_ormid, min_spot_move)
+    spread_adjusted = spot_move_sl > raw_move_ormid
+
     try:
         sized = nno.size_option_trade(quote["ltp"], quote["delta"], spot_move_sl, cfg, lot_size=lot_size)
     except nno.OptionsError:
         return None
+
+    # Compute alternative Stop Loss modes (OR Mid / OR Low / ATR-14) mapped to option premium scale
+    stop_alts: Dict[str, Any] = {
+        "or_mid": sized["stop"],
+        "or_low": sized["stop"],
+        "atr14": sized["stop"],
+    }
+    spot_atr14 = (spot_stop_info or {}).get("atr14")
+    if spot_stop_info:
+        alts_spot = spot_stop_info.get("stop_alternatives") or {}
+        for mode_k in ("or_low", "atr14"):
+            s_spot = alts_spot.get(mode_k)
+            if s_spot is not None:
+                m_move = max(abs(spot_ref - float(s_spot)), min_spot_move)
+                try:
+                    s_alt = nno.size_option_trade(quote["ltp"], quote["delta"], m_move, cfg, lot_size=lot_size)
+                    stop_alts[mode_k] = s_alt["stop"]
+                except nno.OptionsError:
+                    pass
+
+    # 60-Day Time Machine odds based on underlying spot projection
+    is_ce = opt_type.upper() == "CE"
+    spot_tm_stop = (spot_ref - spot_move_sl) if is_ce else (spot_ref + spot_move_sl)
+    spot_tm_target = (spot_ref + 2.0 * spot_move_sl) if is_ce else (spot_ref - 2.0 * spot_move_sl)
+    tm = ntm.evaluate_trade_odds(
+        "^NSEI",
+        entry=spot_ref,
+        stop=spot_tm_stop,
+        target=spot_tm_target,
+        side="buy" if is_ce else "sell",
+        stop_mode="or_mid",
+        replays=ntm.DEFAULT_UI_REPLAYS,
+        basis_label="Nifty Spot (^NSEI) 60d",
+    )
+
+    mom = momentum or {"vol_confirmed": False, "vol_flag": "WAIT", "vol_label": "Awaiting Breakout"}
+    stl = settle_info or {"settle_ok": True, "data_lag_note": None}
+
     return {
         "id": idea_id,
         "mode": "options",
@@ -772,9 +829,20 @@ def _make_option_idea(
         "spot_price": round(spot_ref, 2),
         "spot_trigger": round(spot_trigger, 2),
         "spot_sl": round(spot_sl, 2),
+        "spot_atr14": spot_atr14,
         "entry_price": sized["entry"],
         "stop_loss": sized["stop"],
         "target_price": sized["target"],
+        "stop_mode": "or_mid",
+        "stop_alternatives": stop_alts,
+        "spread_guard_ok": True,
+        "spread_guard_adjusted": spread_adjusted,
+        "settle_ok": bool(stl.get("settle_ok", True)),
+        "vol_confirmed": bool(mom.get("vol_confirmed", False)),
+        "vol_flag": mom.get("vol_flag", "WAIT"),
+        "vol_label": mom.get("vol_label", "Momentum check"),
+        "time_machine": tm,
+        "setups": ["orb"],
         "lots": sized["lots"],
         "lot_size": sized["lot_size"],
         "qty": sized["qty"],
@@ -796,7 +864,12 @@ def _make_option_idea(
 def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[str, Any]:
     st = nno.market_status(cfg)
     nsei = nno.fetch_nsei_data(rng="5d", interval="5m")
-    orb = nno.analyze_nifty_orb(nsei, st)
+    # Apply Bar-Close SETTLE guard before evaluating ORB
+    raw_bars = nsei.get("bars") or []
+    closed_bars, forming_bar, settle_info = nsf.filter_closed_bars(raw_bars, now_dt=st["now"], interval_sec=300)
+    settled_nsei = dict(nsei, bars=closed_bars if closed_bars else raw_bars)
+    orb = nno.analyze_nifty_orb(settled_nsei, st)
+
     feed = get_angel_feed()
     if feed.is_connected():
         aq = feed.get_spot_ltp("^NSEI")
@@ -805,12 +878,33 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
     vix = _get_cached_vix()
     lot_size = int(cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE)
 
+    sess_date = orb.get("session_date")
+    sess_closed = [b for b in (closed_bars or raw_bars) if b["dt"].date().isoformat() == sess_date]
+    eval_bar = forming_bar
+    if sess_closed:
+        or_end = datetime.time(9, 30)
+        post_or = [b for b in sess_closed if b["dt"].time() >= or_end]
+        if orb["option_type"] == "CE":
+            eval_bar = next((b for b in post_or if b["c"] > orb["or_high"]), sess_closed[-1])
+        elif orb["option_type"] == "PE":
+            eval_bar = next((b for b in post_or if b["c"] < orb["or_low"]), sess_closed[-1])
+        else:
+            eval_bar = sess_closed[-1]
+
     ideas: List[Dict[str, Any]] = []
     if orb["option_type"]:
         opt_type = orb["option_type"]
+        side_str = "LONG" if opt_type == "CE" else "SHORT"
+        mom_primary = nsf.evaluate_index_momentum(eval_bar, orb["spot"], opt_type, ema20=orb.get("ema20"))
+        spot_stops = nsf.compute_stop_alternatives(
+            orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side=side_str
+        )
+        display_status = orb["status"]
+        if orb["status"] == "TRIGGERED" and not mom_primary["vol_confirmed"]:
+            display_status = "WEAK_VOL"
         primary = _make_option_idea(
             f"opt-primary-{opt_type.lower()}",
-            orb["status"],
+            display_status,
             opt_type,
             orb["spot"],
             orb["trigger_level"],
@@ -818,7 +912,10 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             strike_mode,
             lot_size,
             cfg,
-            f"ORB {orb['status']} at {orb['trigger_time']} (Spot {orb['trigger_spot']:,.2f}). {orb['confirm_note']}.",
+            f"ORB {orb['status']} at {orb['trigger_time']} (Spot {orb['trigger_spot']:,.2f}). {orb['confirm_note']} | {mom_primary['vol_label']}.",
+            momentum=mom_primary,
+            settle_info=settle_info,
+            spot_stop_info=spot_stops,
         )
         if primary:
             ideas.append(primary)
@@ -835,12 +932,20 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             lot_size,
             cfg,
             f"Alternate {alt_mode.upper()} strike for the same {opt_type} signal (delta & capital trade-off).",
+            momentum=mom_primary,
+            settle_info=settle_info,
+            spot_stop_info=spot_stops,
         )
         if alt:
             ideas.append(alt)
 
         counter = "PE" if opt_type == "CE" else "CE"
         counter_trig = orb["or_low"] if counter == "PE" else orb["or_high"]
+        mom_counter = nsf.evaluate_index_momentum(eval_bar, orb["spot"], counter, ema20=orb.get("ema20"))
+        spot_stops_counter = nsf.compute_stop_alternatives(
+            orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05,
+            side="LONG" if counter == "CE" else "SHORT",
+        )
         c_idea = _make_option_idea(
             f"opt-counter-{counter.lower()}",
             "WATCH",
@@ -852,10 +957,17 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             lot_size,
             cfg,
             f"Reversal hedge setup if Nifty closes {'below OR Low' if counter == 'PE' else 'above OR High'} ({counter_trig:,.2f}).",
+            momentum=mom_counter,
+            settle_info=settle_info,
+            spot_stop_info=spot_stops_counter,
         )
         if c_idea:
             ideas.append(c_idea)
     else:
+        ce_mom = nsf.evaluate_index_momentum(eval_bar, orb["spot"], "CE", ema20=orb.get("ema20"))
+        pe_mom = nsf.evaluate_index_momentum(eval_bar, orb["spot"], "PE", ema20=orb.get("ema20"))
+        ce_stops = nsf.compute_stop_alternatives(orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side="LONG")
+        pe_stops = nsf.compute_stop_alternatives(orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side="SHORT")
         ce_idea = _make_option_idea(
             "opt-watch-ce",
             "WAITING",
@@ -866,7 +978,10 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             strike_mode,
             lot_size,
             cfg,
-            f"Bullish trigger if 5m candle closes above OR High {orb['or_high']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+            f"Bullish trigger if closed 5m candle > OR High {orb['or_high']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+            momentum=ce_mom,
+            settle_info=settle_info,
+            spot_stop_info=ce_stops,
         )
         pe_idea = _make_option_idea(
             "opt-watch-pe",
@@ -878,7 +993,10 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             strike_mode,
             lot_size,
             cfg,
-            f"Bearish trigger if 5m candle closes below OR Low {orb['or_low']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+            f"Bearish trigger if closed 5m candle < OR Low {orb['or_low']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+            momentum=pe_mom,
+            settle_info=settle_info,
+            spot_stop_info=pe_stops,
         )
         for item in (ce_idea, pe_idea):
             if item:
@@ -908,114 +1026,301 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
     }
 
 
-def _equity_candidate_symbols() -> List[str]:
+def _equity_candidate_symbols(limit: int = 120) -> Tuple[List[str], set]:
+    """Build liquid NSE candidate list from watchlist hits, Nifty 50 leaders, and universe.txt."""
     syms: List[str] = []
+    watchlist_hits = set()
     if os.path.isfile(WATCHLIST_PATH):
         try:
             with open(WATCHLIST_PATH, encoding="utf-8") as fh:
                 doc = json.load(fh)
-            for h in (doc.get("hits") or [])[:4]:
+            for h in (doc.get("hits") or [])[:15]:
                 s = str(h.get("symbol") or "").upper()
                 if s and s not in syms:
                     syms.append(s)
+                    watchlist_hits.add(s)
         except (OSError, ValueError):
             pass
-    for s in EQUITY_FALLBACK_SYMBOLS:
+    for s in NIFTY50_LEADERS:
         if s not in syms:
             syms.append(s)
-    return syms[:6]
+    if os.path.isfile(UNIVERSE_PATH):
+        try:
+            with open(UNIVERSE_PATH, encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip().upper()
+                    if s and s.endswith(".NS") and s not in syms:
+                        syms.append(s)
+                        if len(syms) >= limit:
+                            break
+        except OSError:
+            pass
+    return syms[:limit], watchlist_hits
+
+
+def _fetch_spark_daily_batch(batch: List[str]) -> Dict[str, Dict[str, Any]]:
+    path = f"/v7/finance/spark?symbols={nno.urllib.parse.quote(','.join(batch))}&range=3mo&interval=1d"
+    doc = npt.yahoo_get_json(path, timeout=10)
+    out: Dict[str, Dict[str, Any]] = {}
+    for item in ((doc.get("spark") or {}).get("result") or []):
+        resp = (item.get("response") or [None])[0]
+        if not resp:
+            continue
+        meta = resp.get("meta") or {}
+        sym = str(item.get("symbol") or meta.get("symbol") or "").upper()
+        if not sym:
+            continue
+        q = ((resp.get("indicators") or {}).get("quote") or [{}])[0] or {}
+        closes_raw = q.get("close") or []
+        vols_raw = q.get("volume") or []
+        closes = [float(c) for c in closes_raw if c is not None and c > 0]
+        last_bar_vol = next((int(v) for v in reversed(vols_raw) if v is not None), 0)
+        price = float(meta.get("regularMarketPrice") or (closes[-1] if closes else 0.0))
+        vol = int(meta.get("regularMarketVolume") or last_bar_vol or 0)
+        out[sym] = {
+            "symbol": sym,
+            "price": price,
+            "volume": vol,
+            "closes": closes,
+        }
+    return out
+
+
+def _evaluate_single_equity_idea(
+    sym: str,
+    daily_tags: List[str],
+    rupee_vol: float,
+    cfg: Dict[str, Any],
+    st: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    try:
+        chart = npt.fetch_chart_bars(sym, rng="5d", interval="5m")
+    except Exception:
+        return None
+    bars = chart["bars"]
+    if not bars:
+        return None
+
+    session_date = st["now"].date() if st["open"] or st["phase"] == "AFTER_CLOSE" else bars[-1]["dt"].date()
+    day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
+    if not day_bars:
+        session_date = bars[-1]["dt"].date()
+        day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
+    if not day_bars:
+        return None
+
+    closed_day_bars, _, settle_info = nsf.filter_closed_bars(day_bars, now_dt=st["now"], interval_sec=300)
+    use_bars = closed_day_bars if closed_day_bars else day_bars
+
+    or_end_dt = datetime.datetime.combine(session_date, datetime.time(9, 30), tzinfo=npt.IST)
+    or_bars = [b for b in use_bars if b["dt"] < or_end_dt]
+    if not or_bars:
+        return None
+
+    or_high = round(max(b["h"] for b in or_bars), 2)
+    or_low = round(min(b["l"] for b in or_bars), 2)
+    or_mid = round((or_high + or_low) / 2.0, 2)
+    after_or = [b for b in use_bars if b["dt"] >= or_end_dt]
+    trig = next((b for b in after_or if b["c"] > or_high), None)
+
+    last_px = float(chart["price"] or use_bars[-1]["c"])
+    price_source = "Yahoo Live"
+    price_detail = "Yahoo 5m ORB"
+    feed = get_angel_feed()
+    if feed.is_connected():
+        aq = feed.get_equity_ltp(sym)
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            last_px = float(aq["ltp"])
+            price_source = "ANGEL_LIVE"
+            price_detail = f"Angel SmartAPI ({aq.get('tradingsymbol')})"
+
+    vol_info = nsf.evaluate_equity_volume(trig, or_bars, min_volume_x=nsf.DEFAULT_MIN_VOLUME_X)
+    has_daily = any(t in ("breakout_20d", "bull_flag", "reclaim_ma20", "oversold_bounce") for t in daily_tags)
+
+    if trig:
+        status = "TRIGGERED" if vol_info["vol_confirmed"] else "WEAK_VOL"
+        entry_ref = float(trig["c"])
+        setups = ["orb"] + [t for t in daily_tags if t != "orb"]
+    elif has_daily:
+        status = "SETUP"
+        entry_ref = last_px
+        setups = list(daily_tags)
+    else:
+        status = "WAITING"
+        entry_ref = max(last_px, or_high + npt.nse_tick(or_high))
+        setups = ["orb_watch"]
+
+    stop_bundle = nsf.compute_stop_alternatives(
+        entry_ref,
+        or_high,
+        or_low,
+        bars=use_bars,
+        tick=npt.nse_tick(entry_ref),
+        side="LONG",
+        min_risk_pct=nsf.MIN_RISK_PCT,
+    )
+    stop_alts = stop_bundle["stop_alternatives"]
+    stop_mode = "or_mid" if entry_ref > or_mid else "atr14"
+    chosen_stop = stop_alts[stop_mode]
+    if chosen_stop >= entry_ref:
+        return None
+
+    try:
+        sized = npt.size_trade(entry_ref, chosen_stop, None, cfg)
+    except npt.PaperTraderError:
+        return None
+
+    chg_sl = npt.calculate_round_trip_charges(sized["entry"], sized["stop"], sized["qty"], cfg)["total"]
+    chg_tgt = npt.calculate_round_trip_charges(sized["entry"], sized["target"], sized["qty"], cfg)["total"]
+    exp_max_loss = round((sized["entry"] - sized["stop"]) * sized["qty"] + chg_sl, 2)
+    exp_profit = round((sized["target"] - sized["entry"]) * sized["qty"] - chg_tgt, 2)
+    rr = round((sized["target"] - sized["entry"]) / sized["risk_per_share"], 2)
+
+    setup_badges_txt = ", ".join(s.upper().replace("_", " ") for s in setups[:3])
+    if trig:
+        trig_note = (
+            f"ORB at {(trig['dt'] + datetime.timedelta(minutes=5)).strftime('%H:%M IST')} @ ₹{trig['c']:,.2f} "
+            f"({vol_info['vol_label']})"
+        )
+    elif has_daily:
+        trig_note = f"Daily setup [{setup_badges_txt}] @ ₹{last_px:,.2f}"
+    else:
+        trig_note = f"Last ₹{last_px:,.2f}; awaiting closed 5m > OR High ₹{or_high:,.2f}"
+
+    return {
+        "id": f"eq-{sym}",
+        "mode": "equity",
+        "status": status,
+        "title": f"BUY {sym}",
+        "symbol": sym,
+        "strike": None,
+        "option_type": None,
+        "expiry": None,
+        "spot_price": round(last_px, 2),
+        "spot_trigger": or_high,
+        "spot_sl": chosen_stop,
+        "spot_atr14": stop_bundle.get("atr14"),
+        "entry_price": sized["entry"],
+        "stop_loss": sized["stop"],
+        "target_price": sized["target"],
+        "stop_mode": stop_mode,
+        "stop_alternatives": stop_alts,
+        "spread_guard_ok": True,
+        "settle_ok": bool(settle_info.get("settle_ok", True)),
+        "vol_confirmed": bool(vol_info.get("vol_confirmed", False)) if trig else bool(has_daily),
+        "vol_flag": vol_info.get("vol_flag", "WAIT") if trig else ("SETUP_OK" if has_daily else "WAIT"),
+        "vol_ratio": vol_info.get("vol_ratio"),
+        "vol_label": vol_info.get("vol_label") if trig else (setup_badges_txt if has_daily else "Awaiting ORB"),
+        "setups": setups,
+        "rupee_volume": round(rupee_vol, 0),
+        "lots": sized["qty"],
+        "lot_size": 1,
+        "qty": sized["qty"],
+        "capital_required": sized["trade_value"],
+        "est_charges": sized["est_total_charges"],
+        "expected_max_loss_net": exp_max_loss,
+        "expected_profit_net": exp_profit,
+        "rr_ratio": rr,
+        "source": price_source,
+        "source_detail": f"{price_detail} · {setup_badges_txt}",
+        "is_estimated": False,
+        "rationale": f"{trig_note} | OR ₹{or_low:,.2f}–₹{or_high:,.2f} | ATR14 ₹{stop_bundle.get('atr14') or 0:.2f}",
+    }
 
 
 def _build_equity_ideas(cfg: Dict[str, Any]) -> Dict[str, Any]:
     st = npt.market_status(cfg)
-    candidates = _equity_candidate_symbols()
-    ideas: List[Dict[str, Any]] = []
+    universe_syms, wl_hits = _equity_candidate_symbols(limit=120)
 
-    for sym in candidates:
-        try:
-            chart = npt.fetch_chart_bars(sym, rng="5d", interval="5m")
-        except Exception:
-            continue
-        bars = chart["bars"]
-        if not bars:
-            continue
-        session_date = st["now"].date() if st["open"] or st["phase"] == "AFTER_CLOSE" else bars[-1]["dt"].date()
-        day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
-        if not day_bars:
-            session_date = bars[-1]["dt"].date()
-            day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
-        if not day_bars:
-            continue
+    # Stage 1: Fast batched Yahoo spark scan across liquid NSE universe (min ₹20, min 500k vol)
+    spark_data: Dict[str, Dict[str, Any]] = {}
+    batches = [universe_syms[i : i + 20] for i in range(0, len(universe_syms), 20)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_fetch_spark_daily_batch, b) for b in batches]
+        for fut in as_completed(futs):
+            try:
+                spark_data.update(fut.result())
+            except Exception:
+                pass
 
-        or_end_dt = datetime.datetime.combine(session_date, datetime.time(9, 30), tzinfo=npt.IST)
-        or_bars = [b for b in day_bars if b["dt"] < or_end_dt]
-        if not or_bars:
+    scored_stage1: List[Tuple[int, int, float, str, List[str]]] = []
+    for sym in universe_syms:
+        row = spark_data.get(sym)
+        if not row:
             continue
-
-        or_high = round(max(b["h"] for b in or_bars), 2)
-        or_low = round(min(b["l"] for b in or_bars), 2)
-        or_mid = round((or_high + or_low) / 2.0, 2)
-        closed_bars = [b for b in day_bars if (b["t"] % 300 == 0) and (b["dt"] + datetime.timedelta(minutes=5) <= st["now"])]
-        after_or = [b for b in closed_bars if b["dt"] >= or_end_dt]
-        trig = next((b for b in after_or if b["c"] > or_high), None)
-
-        last_px = float(chart["price"] or day_bars[-1]["c"])
-        status = "TRIGGERED" if trig else "WAITING"
-        entry_ref = float(trig["c"]) if trig else max(last_px, or_high + npt.nse_tick(or_high))
-        if entry_ref <= or_mid:
+        px = row["price"]
+        vol = row["volume"]
+        if px < 20.0 or vol < 500000:
             continue
-        try:
-            sized = npt.size_trade(entry_ref, or_mid, None, cfg)
-        except npt.PaperTraderError:
-            continue
+        tags, _ = nsf.find_daily_setups(row["closes"])
+        # Keep liquid watchlist hits, multi-pattern matches, or top rupee-volume leaders
+        rupee_vol = px * vol
+        is_wl = 1 if sym in wl_hits else 0
+        scored_stage1.append((len(tags), is_wl, rupee_vol, sym, tags))
 
-        chg_sl = npt.calculate_round_trip_charges(sized["entry"], sized["stop"], sized["qty"], cfg)["total"]
-        chg_tgt = npt.calculate_round_trip_charges(sized["entry"], sized["target"], sized["qty"], cfg)["total"]
-        exp_max_loss = round((sized["entry"] - sized["stop"]) * sized["qty"] + chg_sl, 2)
-        exp_profit = round((sized["target"] - sized["entry"]) * sized["qty"] - chg_tgt, 2)
-        rr = round((sized["target"] - sized["entry"]) / sized["risk_per_share"], 2)
+    if scored_stage1:
+        scored_stage1.sort(key=lambda x: (-(1 if x[0] > 0 else 0), -x[1], -x[0], -x[2]))
+        top_stage2 = [(item[3], item[4], item[2]) for item in scored_stage1[:12]]
+    else:
+        top_stage2 = [(s, [], 0.0) for s in EQUITY_FALLBACK_SYMBOLS[:8]]
 
-        trig_note = (
-            f"ORB triggered at {(trig['dt'] + datetime.timedelta(minutes=5)).strftime('%H:%M IST')} @ ₹{trig['c']:,.2f} (> OR High ₹{or_high:,.2f})"
-            if trig
-            else f"Last ₹{last_px:,.2f}; awaiting 5m close > OR High ₹{or_high:,.2f}"
+    # Stage 2: Concurrent 5m ORB + SETTLE + Volume Confirmation + ATR stops on top 12
+    raw_ideas: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_evaluate_single_equity_idea, sym, tags, rvol, cfg, st) for sym, tags, rvol in top_stage2]
+        for fut in as_completed(futs):
+            try:
+                idea = fut.result()
+                if idea:
+                    raw_ideas.append(idea)
+            except Exception:
+                pass
+
+    status_rank = {"TRIGGERED": 0, "SETUP": 1, "WEAK_VOL": 2, "WAITING": 3}
+    raw_ideas.sort(
+        key=lambda x: (
+            status_rank.get(x["status"], 4),
+            -len(x.get("setups") or []),
+            -(x.get("rupee_volume") or 0.0),
+            -x["expected_profit_net"],
         )
-        ideas.append({
-            "id": f"eq-{sym}",
-            "mode": "equity",
-            "status": status,
-            "title": f"BUY {sym}",
-            "symbol": sym,
-            "strike": None,
-            "option_type": None,
-            "expiry": None,
-            "spot_price": round(last_px, 2),
-            "spot_trigger": or_high,
-            "spot_sl": or_mid,
-            "entry_price": sized["entry"],
-            "stop_loss": sized["stop"],
-            "target_price": sized["target"],
-            "lots": sized["qty"],
-            "lot_size": 1,
-            "qty": sized["qty"],
-            "capital_required": sized["trade_value"],
-            "est_charges": sized["est_total_charges"],
-            "expected_max_loss_net": exp_max_loss,
-            "expected_profit_net": exp_profit,
-            "rr_ratio": rr,
-            "source": "Yahoo Live",
-            "source_detail": "Yahoo 5m ORB",
-            "is_estimated": False,
-            "rationale": f"{trig_note} | OR ₹{or_low:,.2f}–₹{or_high:,.2f} (Mid ₹{or_mid:,.2f})",
-        })
+    )
+    ideas = raw_ideas[:8]
 
-    ideas.sort(key=lambda x: (0 if x["status"] == "TRIGGERED" else 1, -x["expected_profit_net"]))
+    # Stage 3: Attach 60-Day Time Machine odds concurrently (5-min cached)
+    if ideas:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tm_futs = {
+                pool.submit(
+                    ntm.evaluate_trade_odds,
+                    idea["symbol"],
+                    idea["entry_price"],
+                    idea["stop_loss"],
+                    idea["target_price"],
+                    "buy",
+                    idea.get("stop_mode", "or_mid"),
+                    ntm.DEFAULT_UI_REPLAYS,
+                    f"{idea['symbol']} 60d",
+                ): idea
+                for idea in ideas
+            }
+            for fut, idea in tm_futs.items():
+                try:
+                    idea["time_machine"] = fut.result()
+                except Exception:
+                    idea["time_machine"] = {"available": False, "verdict": "NEUTRAL", "verdict_label": "UNAVAILABLE"}
+
     trig_cnt = sum(1 for i in ideas if i["status"] == "TRIGGERED")
+    setup_cnt = sum(1 for i in ideas if i["status"] == "SETUP")
+    weak_cnt = sum(1 for i in ideas if i["status"] == "WEAK_VOL")
     return {
         "mode": "equity",
         "generated_at": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
         "insight": {
-            "headline": f"Scanned {len(candidates)} NSE leaders/watchlist names: {trig_cnt} ORB breakouts active, {len(ideas) - trig_cnt} waiting.",
+            "headline": (
+                f"Scanned {len(spark_data) or len(top_stage2)} liquid NSE stocks (₹20+, 500k+ vol): "
+                f"{trig_cnt} confirmed ORB, {setup_cnt} daily setups, {weak_cnt} weak-vol triggers."
+            ),
             "top_pick": ideas[0]["title"] if ideas else "No qualified equity setup",
         },
         "ideas": ideas,

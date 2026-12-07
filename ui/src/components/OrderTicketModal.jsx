@@ -18,6 +18,7 @@ export default function OrderTicketModal({
   const [entryPrice, setEntryPrice] = useState('')
   const [stopLoss, setStopLoss] = useState('')
   const [targetPrice, setTargetPrice] = useState('')
+  const [stopMode, setStopMode] = useState('or_mid')
   const [lotsOrQty, setLotsOrQty] = useState(1)
   const [forceAfterHours, setForceAfterHours] = useState(false)
   const [syncLtpDraft, setSyncLtpDraft] = useState('')
@@ -28,6 +29,7 @@ export default function OrderTicketModal({
     setEntryPrice(String(idea.entry_price ?? ''))
     setStopLoss(String(idea.stop_loss ?? ''))
     setTargetPrice(String(idea.target_price ?? ''))
+    setStopMode(idea.stop_mode || 'or_mid')
     setLotsOrQty(Number(isOptions ? idea.lots : idea.qty) || 1)
     setForceAfterHours(false)
     setSyncLtpDraft('')
@@ -62,6 +64,18 @@ export default function OrderTicketModal({
   const capExceeded = capitalReq > availCap
   const marketClosedOrCutoff = !status?.market?.can_enter
 
+  const applyStopMode = (nextMode) => {
+    setStopMode(nextMode)
+    const altSl = idea?.stop_alternatives?.[nextMode]
+    if (altSl != null && Number(altSl) > 0 && Number(altSl) < entryNum) {
+      const tick = isOptions ? 0.05 : entryNum < 250 ? 0.01 : 0.05
+      const rawTgt = entryNum + 2.0 * (entryNum - Number(altSl))
+      const roundedTgt = Math.round((Math.ceil(rawTgt / tick - 1e-9) * tick) * 100) / 100
+      setStopLoss(String(altSl))
+      setTargetPrice(String(roundedTgt))
+    }
+  }
+
   const handleSubmit = (e) => {
     e.preventDefault()
     onExecute({
@@ -77,7 +91,7 @@ export default function OrderTicketModal({
       lots_or_qty: Number(lotsOrQty) || 1,
       lot_size: isOptions ? lotSize : 1,
       force: forceAfterHours,
-      notes: `UI ${orderType} ticket`,
+      notes: `UI ${orderType} [${stopMode.toUpperCase()}] ticket`,
     })
   }
 
@@ -187,6 +201,69 @@ export default function OrderTicketModal({
               </button>
             </div>
           </div>
+
+          {/* Time Machine & Quality Strip */}
+          {(idea.time_machine?.available || idea.vol_label) && (
+            <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+              {idea.vol_label && (
+                <span className={idea.vol_confirmed ? 'text-emerald-300 font-medium' : 'text-orange-300 font-medium'}>
+                  {idea.vol_label}
+                </span>
+              )}
+              {idea.time_machine?.available && (
+                <span className="font-mono-num text-slate-300">
+                  Win {idea.time_machine.p_target}% | Stop {idea.time_machine.p_stop}% |{' '}
+                  <strong
+                    className={
+                      idea.time_machine.verdict === 'STRONG_EDGE'
+                        ? 'text-emerald-300'
+                        : idea.time_machine.verdict === 'LOW_ODDS'
+                        ? 'text-red-300'
+                        : 'text-amber-300'
+                    }
+                  >
+                    {idea.time_machine.verdict_label}
+                  </strong>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Stop Loss Mode Switcher (OR Mid / ATR-14) */}
+          {idea.stop_alternatives && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-slate-400">
+                  Stop Mode {idea.spot_atr14 ? `(ATR14: ₹${idea.spot_atr14})` : ''}
+                </label>
+                <span className="text-[10px] text-slate-500">1:2 RR auto-updated</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-[#1E2636] bg-[#0B0E14] p-1">
+                {[
+                  { key: 'or_mid', label: 'OR Mid' },
+                  { key: 'atr14', label: 'ATR-14' },
+                  { key: 'or_low', label: isOptions && idea.option_type === 'PE' ? 'OR High' : 'OR Low' },
+                ].map((opt) => {
+                  const val = idea.stop_alternatives?.[opt.key]
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={val == null}
+                      onClick={() => applyStopMode(opt.key)}
+                      className={`py-1 text-[11px] font-medium rounded-md transition cursor-pointer ${
+                        stopMode === opt.key
+                          ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                          : 'text-slate-400 hover:text-slate-200 disabled:opacity-40'
+                      }`}
+                    >
+                      {opt.label} {val != null ? `(₹${val})` : ''}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Entry, SL, Target */}
           <div className="grid grid-cols-3 gap-2.5">
