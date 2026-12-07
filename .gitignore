@@ -1,0 +1,34 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.swp
+.*.swp
+
+# Local Runtime Config & State
+trader/config.json
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs, Reports & Cached Exchange Scrip Master
+logs/
+reports/
+scrip_master_*.json
+
+# Python Virtualenvs & Caches
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+.ui_venv/
+
+# Frontend Dependencies & Build Artifacts
+ui/node_modules/
+ui/dist/
+ui/.vite/
+
+# Local Symlink to Separate US Repo
+day_skill_us

@@ -1,0 +1,1725 @@
+#!/home/dtp202505-u03/nse_trading/.ui_venv/bin/python3
+"""
+FastAPI Backend Bridge for the NSE Paper Trading Terminal UI
+============================================================
+Connects the React/Vite trading terminal directly to:
+  - /home/dtp202505-u03/nse_trading/nse_nifty_options.py (Options engine + options_paper_trades.db)
+  - /home/dtp202505-u03/nse_trading/nse_paper_trader.py  (Equity engine + paper_trades.db)
+  - /home/dtp202505-u03/nse_trading/trader/config.json
+"""
+
+from contextlib import asynccontextmanager
+import datetime
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    def load_dotenv(*args, **kwargs):
+        return False
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+WORKSPACE = os.path.dirname(os.path.abspath(__file__))
+if WORKSPACE not in sys.path:
+    sys.path.insert(0, WORKSPACE)
+
+load_dotenv(os.path.join(WORKSPACE, ".env"), override=False)
+
+import nse_nifty_options as nno  # noqa: E402
+import nse_paper_trader as npt   # noqa: E402
+from angel_feed import get_angel_feed  # noqa: E402
+
+WATCHLIST_PATH = os.path.join(WORKSPACE, "trader", "watchlist.json")
+EQUITY_FALLBACK_SYMBOLS = [
+    "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS"
+]
+
+# Short TTL caches to keep 2s live-tick polling snappy
+_IDEAS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_CACHE_TTL_SEC = 25.0
+
+_VIX_CACHE: Dict[str, Any] = {"ts": 0.0, "val": 15.0}
+_VIX_TTL_SEC = 30.0
+
+# Cached Yahoo base candle + prev_close when Angel One supplies sub-second live LTP ticks
+_YAHOO_BASE_CACHE: Dict[str, Dict[str, Any]] = {}
+_YAHOO_BASE_TTL_SEC = 15.0
+
+# NSE Option Chain cache (avoids retrying HTTP 403 on every 2-3s tick)
+_NSE_OC_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": False, "rows": [], "expiries": [], "error": None}
+_NSE_OC_TTL_SEC = 45.0
+
+
+@asynccontextmanager
+async def lifespan(app_inst: FastAPI):
+    feed = get_angel_feed()
+    try:
+        feed.start()
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            feed.stop()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="NSE Paper Trading Terminal API", version="2.2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Request Models
+# ---------------------------------------------------------------------------
+
+class ExecuteTradeRequest(BaseModel):
+    mode: str = "options"                      # "options" | "equity"
+    symbol: str = "^NSEI"
+    strike: Optional[int] = None
+    option_type: Optional[str] = None          # "CE" | "PE" | None
+    expiry: Optional[str] = None
+    order_type: str = "MARKET"                 # "MARKET" | "LIMIT"
+    entry_price: Optional[float] = None
+    stop_loss: float
+    target_price: float
+    lots_or_qty: int = 1
+    lot_size: Optional[int] = None
+    notes: Optional[str] = ""
+    force: bool = False
+
+
+class CloseTradeRequest(BaseModel):
+    id: int
+    mode: str = "options"                      # "options" | "equity"
+    exit_price: Optional[float] = None
+    reason: str = "MANUAL"
+
+
+class OptionLtpRequest(BaseModel):
+    strike: Optional[int] = None
+    option_type: Optional[str] = None          # "CE" | "PE"
+    expiry: Optional[str] = None
+    trade_id: Optional[int] = None
+    ltp: float
+    source: str = "MANUAL_LTP"
+
+
+# ---------------------------------------------------------------------------
+# Option LTP Feeds & Live Quote Resolution
+# ---------------------------------------------------------------------------
+
+def _ensure_ltp_table(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS option_ltp_feeds (
+            contract_key TEXT PRIMARY KEY,
+            expiry TEXT NOT NULL,
+            strike INTEGER NOT NULL,
+            option_type TEXT NOT NULL,
+            ltp REAL NOT NULL,
+            spot_ref REAL,
+            source TEXT NOT NULL DEFAULT 'LIVE LTP',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _contract_key(expiry: str, strike: int, opt_type: str) -> str:
+    return f"{expiry}|{int(strike)}|{opt_type.upper()}"
+
+
+def _get_synced_ltp(expiry: str, strike: int, opt_type: str) -> Optional[Dict[str, Any]]:
+    conn = nno.get_db()
+    try:
+        _ensure_ltp_table(conn)
+        row = conn.execute(
+            "SELECT * FROM option_ltp_feeds WHERE contract_key = ?",
+            (_contract_key(expiry, strike, opt_type),),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _get_cached_vix() -> float:
+    now_ts = time.time()
+    if now_ts - _VIX_CACHE["ts"] < _VIX_TTL_SEC:
+        return float(_VIX_CACHE["val"])
+    feed = get_angel_feed()
+    if feed.is_connected():
+        aq = feed.get_spot_ltp("^INDIAVIX")
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            vix = float(aq["ltp"])
+            _VIX_CACHE["ts"] = now_ts
+            _VIX_CACHE["val"] = vix
+            return vix
+    vix = nno.fetch_india_vix(default_vix=float(_VIX_CACHE["val"] or 15.0))
+    _VIX_CACHE["ts"] = now_ts
+    _VIX_CACHE["val"] = vix
+    return vix
+
+
+def _fetch_nse_chain_cached(force: bool = False) -> Dict[str, Any]:
+    now_ts = time.time()
+    if not force and (now_ts - _NSE_OC_CACHE["ts"] < _NSE_OC_TTL_SEC):
+        return _NSE_OC_CACHE
+    try:
+        jar = nno.http.cookiejar.CookieJar()
+        opener = nno.urllib.request.build_opener(nno.urllib.request.HTTPCookieProcessor(jar))
+        headers = {
+            "User-Agent": nno.BROWSER_UA,
+            "Accept": "application/json,text/html,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        opener.open(nno.urllib.request.Request("https://www.nseindia.com", headers=headers), timeout=6).read()
+        req = nno.urllib.request.Request(
+            "https://www.nseindia.com/api/option-chain-indices?symbol=NIFTY",
+            headers={**headers, "Referer": "https://www.nseindia.com/option-chain"},
+        )
+        with opener.open(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        records = data.get("records") or {}
+        _NSE_OC_CACHE.update({
+            "ts": now_ts,
+            "ok": True,
+            "rows": records.get("data") or [],
+            "expiries": records.get("expiryDates") or [],
+            "error": None,
+        })
+    except Exception as exc:
+        _NSE_OC_CACHE.update({
+            "ts": now_ts,
+            "ok": False,
+            "rows": [],
+            "expiries": [],
+            "error": str(exc),
+        })
+    return _NSE_OC_CACHE
+
+
+def _resolve_option_quote(
+    spot: float,
+    strike: int,
+    option_type: str,
+    expiry_override: Optional[str] = None,
+    iv_hint: Optional[float] = None,
+    force_nse: bool = False,
+) -> Dict[str, Any]:
+    """
+    Resolve option LTP in priority order:
+      1. Angel One SmartAPI live LTP (`ANGEL_LIVE`) -> `is_estimated = False`
+      2. Manually synced live LTP feed (`option_ltp_feeds`, `MANUAL_LTP`) -> `is_estimated = False`
+      3. Live NSE Option Chain (`nseindia.com`, `LIVE NSE`) -> `is_estimated = False`
+      4. Black-Scholes via live `^INDIAVIX` (`EST_BS`) -> `is_estimated = True`
+    """
+    opt_type = option_type.upper()
+    exp_date = nno.parse_nse_expiry_date(expiry_override) if expiry_override else nno.next_nifty_expiry()
+    canonical_expiry = exp_date.strftime("%d-%b-%Y")
+    expiry_label = expiry_override or canonical_expiry
+
+    now = nno.now_ist()
+    exp_close = datetime.datetime.combine(exp_date, nno.MARKET_CLOSE, tzinfo=nno.IST)
+    secs_left = max(1800.0, (exp_close - now).total_seconds())
+    t_years = secs_left / (365.0 * 24.0 * 3600.0)
+    vix = float(iv_hint) if (iv_hint and iv_hint > 0) else _get_cached_vix()
+
+    # 1. Angel One SmartAPI Live LTP
+    feed = get_angel_feed()
+    if feed.is_connected():
+        aq = feed.get_option_ltp(int(strike), opt_type, expiry=exp_date)
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            _, delta = nno.black_scholes_price_delta(spot, strike, t_years, nno.RISK_FREE_RATE, vix / 100.0, opt_type)
+            return {
+                "expiry": expiry_label,
+                "strike": int(strike),
+                "option_type": opt_type,
+                "ltp": nno.round_option_tick(float(aq["ltp"]), "nearest"),
+                "iv": vix,
+                "oi": None,
+                "delta": delta,
+                "source": "ANGEL_LIVE",
+                "source_detail": f"Angel SmartAPI ({aq.get('tradingsymbol')} · {aq.get('source')} · {aq.get('updated_ist')})",
+                "is_estimated": False,
+                "synced_at": aq.get("updated_ist"),
+            }
+
+    # 2. Check manually synced live LTP feed
+    synced = _get_synced_ltp(expiry_label, strike, opt_type)
+    if not synced and expiry_label != canonical_expiry:
+        synced = _get_synced_ltp(canonical_expiry, strike, opt_type)
+    if synced:
+        _, delta = nno.black_scholes_price_delta(spot, strike, t_years, nno.RISK_FREE_RATE, vix / 100.0, opt_type)
+        raw_src = str(synced.get("source") or "").strip()
+        src_label = "MANUAL_LTP" if raw_src in ("", "LIVE LTP", "MANUAL_LTP") else raw_src
+        return {
+            "expiry": expiry_label,
+            "strike": int(strike),
+            "option_type": opt_type,
+            "ltp": nno.round_option_tick(float(synced["ltp"]), "nearest"),
+            "iv": vix,
+            "oi": None,
+            "delta": delta,
+            "source": src_label,
+            "source_detail": f"Manual Sync {synced['updated_at']}",
+            "is_estimated": False,
+            "synced_at": synced["updated_at"],
+        }
+
+    # 3. Check live NSE Option Chain (cached 45s)
+    oc = _fetch_nse_chain_cached(force=force_nse)
+    if oc["ok"]:
+        exp_target = expiry_override or (oc["expiries"][0] if oc["expiries"] else expiry_label)
+        for row in oc["rows"]:
+            if int(row.get("strikePrice") or 0) != int(strike):
+                continue
+            if exp_target and row.get("expiryDate") != exp_target:
+                continue
+            leg = row.get(opt_type)
+            if isinstance(leg, dict) and leg.get("lastPrice"):
+                iv = float(leg.get("impliedVolatility") or vix)
+                _, delta = nno.black_scholes_price_delta(spot, strike, t_years, nno.RISK_FREE_RATE, iv / 100.0, opt_type)
+                return {
+                    "expiry": row.get("expiryDate") or exp_target,
+                    "strike": int(strike),
+                    "option_type": opt_type,
+                    "ltp": nno.round_option_tick(float(leg["lastPrice"]), "nearest"),
+                    "iv": iv,
+                    "oi": int(leg.get("openInterest") or 0),
+                    "delta": delta,
+                    "source": "LIVE NSE",
+                    "source_detail": "NSE Option Chain",
+                    "is_estimated": False,
+                    "synced_at": None,
+                }
+
+    # 4. Black-Scholes fallback explicitly labeled EST_BS
+    bs_px, delta = nno.black_scholes_price_delta(spot, strike, t_years, nno.RISK_FREE_RATE, vix / 100.0, opt_type)
+    return {
+        "expiry": expiry_label,
+        "strike": int(strike),
+        "option_type": opt_type,
+        "ltp": nno.round_option_tick(bs_px, "nearest"),
+        "iv": vix,
+        "oi": None,
+        "delta": delta,
+        "source": "EST_BS",
+        "source_detail": f"Black-Scholes (VIX {vix:.2f}%; Angel offline, NSE blocked: {oc.get('error') or 'unavailable'})",
+        "is_estimated": True,
+        "synced_at": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Combined Risk, Chart Mapping & Logs
+# ---------------------------------------------------------------------------
+
+def _combined_risk_summary(cfg: Dict[str, Any], today_str: str) -> Dict[str, Any]:
+    """Compute combined daily risk and capital deployed across options + equity DBs."""
+    opt_conn = nno.get_db()
+    eq_conn = npt.get_db()
+    try:
+        opt_guard = nno.daily_loss_status(opt_conn, today_str, cfg)
+        eq_guard = npt.daily_loss_status(eq_conn, today_str, cfg)
+        opt_open = opt_conn.execute("SELECT COUNT(*) FROM option_trades WHERE status = 'OPEN'").fetchone()[0]
+        eq_open = eq_conn.execute("SELECT COUNT(*) FROM trades WHERE status = 'OPEN'").fetchone()[0]
+    finally:
+        opt_conn.close()
+        eq_conn.close()
+
+    max_daily = float(cfg.get("max_daily_loss_inr", 4000.0))
+    capital = float(cfg.get("capital_inr", 200000.0))
+
+    realized_net = round(opt_guard["realized_net_pnl"] + eq_guard["realized_net_pnl"], 2)
+    realized_loss = round(max(0.0, -realized_net), 2)
+    open_risk = round(opt_guard["open_risk"] + eq_guard["open_risk"], 2)
+    committed_risk = round(realized_loss + open_risk, 2)
+    remaining_risk = round(max_daily - committed_risk, 2)
+    open_capital = round(opt_guard["open_capital"] + eq_guard["open_exposure"], 2)
+    available_capital = round(max(0.0, capital - open_capital), 2)
+
+    return {
+        "capital_inr": capital,
+        "max_loss_per_trade_inr": float(cfg.get("max_loss_per_trade_inr", 2000.0)),
+        "max_daily_loss_inr": max_daily,
+        "realized_net_pnl": realized_net,
+        "realized_loss": realized_loss,
+        "open_risk": open_risk,
+        "committed_risk": committed_risk,
+        "remaining_risk": remaining_risk,
+        "open_capital": open_capital,
+        "available_capital": available_capital,
+        "breached": realized_loss >= max_daily,
+        "options_open_count": int(opt_open),
+        "equity_open_count": int(eq_open),
+    }
+
+
+def _normalize_chart_symbol(symbol: str) -> str:
+    s = (symbol or "^NSEI").strip().upper()
+    if s.startswith("^") or s.endswith((".NS", ".BO")) or "." in s:
+        return s
+    return s + ".NS"
+
+
+def _parse_yahoo_candles(data: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    res_list = (data.get("chart") or {}).get("result") or []
+    if not res_list:
+        return {}, []
+    r = res_list[0]
+    meta = r.get("meta") or {}
+    q = ((r.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    stamps = r.get("timestamp") or []
+    opens = q.get("open") or []
+    highs = q.get("high") or []
+    lows = q.get("low") or []
+    closes = q.get("close") or []
+    vols = q.get("volume") or []
+
+    by_ts: Dict[int, Dict[str, Any]] = {}
+    for i, ts in enumerate(stamps):
+        c = closes[i] if i < len(closes) else None
+        if ts is None or c is None:
+            continue
+        t_int = int(ts)
+        dt_ist = (nno.EPOCH_UTC + datetime.timedelta(seconds=t_int)).astimezone(nno.IST)
+        if not (nno.MARKET_OPEN <= dt_ist.time() < nno.MARKET_CLOSE):
+            continue
+        by_ts[t_int] = {
+            "time": t_int,
+            "time_ist": dt_ist.strftime("%H:%M"),
+            "date": dt_ist.date().isoformat(),
+            "open": round(float(opens[i] if i < len(opens) and opens[i] is not None else c), 2),
+            "high": round(float(highs[i] if i < len(highs) and highs[i] is not None else c), 2),
+            "low": round(float(lows[i] if i < len(lows) and lows[i] is not None else c), 2),
+            "close": round(float(c), 2),
+            "volume": int(vols[i] if i < len(vols) and vols[i] is not None else 0),
+        }
+    return meta, [by_ts[t] for t in sorted(by_ts)]
+
+
+def _fetch_chart_series(symbol: str, interval: str = "5m", rng: str = "1d") -> Dict[str, Any]:
+    """Fetch Yahoo Finance OHLCV candles in IST, ensuring non-empty bars & EMA-20 warmup."""
+    sym = _normalize_chart_symbol(symbol)
+    valid_intervals = {"1m", "5m", "15m"}
+    iv = interval if interval in valid_intervals else "5m"
+    fetch_rng = "5d" if iv in ("5m", "15m") else (rng if rng in ("1d", "5d") else "1d")
+    path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range={fetch_rng}&interval={iv}"
+    data = nno.yahoo_get_json(path)
+    meta, all_bars = _parse_yahoo_candles(data)
+    if not all_bars and fetch_rng != "5d":
+        path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range=5d&interval={iv}"
+        data = nno.yahoo_get_json(path)
+        meta, all_bars = _parse_yahoo_candles(data)
+    if not all_bars:
+        raise nno.OptionsError(f"No regular-session bars found for {sym}.")
+
+    ema_period = 20
+    k = 2.0 / (ema_period + 1)
+    ema_vals: List[Dict[str, Any]] = []
+    running_ema: Optional[float] = None
+    closes_list = [b["close"] for b in all_bars]
+    for idx, b in enumerate(all_bars):
+        if idx < ema_period - 1:
+            running_ema = sum(closes_list[: idx + 1]) / (idx + 1)
+        elif idx == ema_period - 1:
+            running_ema = sum(closes_list[:ema_period]) / ema_period
+        else:
+            running_ema = (b["close"] * k) + (running_ema * (1.0 - k))
+        ema_vals.append({"time": b["time"], "value": round(running_ema, 2)})
+
+    latest_session_date = all_bars[-1]["date"]
+    if rng == "1d":
+        visible_bars = [b for b in all_bars if b["date"] == latest_session_date]
+        visible_times = {b["time"] for b in visible_bars}
+        visible_ema = [e for e in ema_vals if e["time"] in visible_times]
+    else:
+        visible_bars = all_bars
+        visible_ema = ema_vals
+
+    latest_bars = [b for b in all_bars if b["date"] == latest_session_date]
+    or_bars = [b for b in latest_bars if b["time_ist"] < "09:30"]
+    or_high = round(max(b["high"] for b in or_bars), 2) if or_bars else None
+    or_low = round(min(b["low"] for b in or_bars), 2) if or_bars else None
+    or_mid = round((or_high + or_low) / 2.0, 2) if (or_high is not None and or_low is not None) else None
+
+    last_price = meta.get("regularMarketPrice")
+    if last_price is None:
+        last_price = visible_bars[-1]["close"]
+    prev_close = meta.get("previousClose") or meta.get("chartPreviousClose")
+
+    price_source = "FALLBACK_YAHOO"
+    feed = get_angel_feed()
+    if feed.is_connected():
+        aq = feed.get_spot_ltp(sym)
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            last_price = float(aq["ltp"])
+            price_source = "ANGEL_LIVE"
+            if visible_bars:
+                last_b = dict(visible_bars[-1])
+                last_b["close"] = round(last_price, 2)
+                last_b["high"] = round(max(last_b["high"], last_price), 2)
+                last_b["low"] = round(min(last_b["low"], last_price), 2)
+                visible_bars = visible_bars[:-1] + [last_b]
+
+    # Seed fast tick base cache so subsequent 2s ticks do not block on Yahoo
+    _YAHOO_BASE_CACHE[f"{sym}|{iv}"] = {
+        "ts": time.time(),
+        "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+        "latest_candle": dict(visible_bars[-1]) if visible_bars else None,
+    }
+
+    return {
+        "symbol": sym,
+        "interval": iv,
+        "range": rng,
+        "session_date": latest_session_date,
+        "price": round(float(last_price), 2),
+        "price_source": price_source,
+        "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+        "opening_range": {"high": or_high, "low": or_low, "mid": or_mid, "bars": len(or_bars)},
+        "candles": visible_bars,
+        "ema20": visible_ema,
+        "latest_ema20": ema_ema_last(visible_ema),
+    }
+
+
+def ema_ema_last(ema_vals: List[Dict[str, Any]]) -> Optional[float]:
+    return ema_vals[-1]["value"] if ema_vals else None
+
+
+def _get_yahoo_base_quote(sym: str, iv: str) -> Dict[str, Any]:
+    cache_key = f"{sym}|{iv}"
+    cached = _YAHOO_BASE_CACHE.get(cache_key)
+    now_ts = time.time()
+    if cached and (now_ts - cached["ts"]) < _YAHOO_BASE_TTL_SEC and cached.get("latest_candle"):
+        return cached
+
+    path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range=1d&interval={iv}"
+    data = nno.yahoo_get_json(path, timeout=8)
+    meta, bars = _parse_yahoo_candles(data)
+    if not bars:
+        path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range=5d&interval={iv}"
+        data = nno.yahoo_get_json(path, timeout=8)
+        meta, bars = _parse_yahoo_candles(data)
+    if not bars:
+        if cached and cached.get("latest_candle"):
+            return cached
+        raise nno.OptionsError(f"No bars available for {sym}.")
+    last_price = meta.get("regularMarketPrice")
+    if last_price is None:
+        last_price = bars[-1]["close"]
+    prev_close = meta.get("previousClose") or meta.get("chartPreviousClose")
+    entry = {
+        "ts": now_ts,
+        "price": round(float(last_price), 2),
+        "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+        "latest_candle": bars[-1],
+    }
+    _YAHOO_BASE_CACHE[cache_key] = entry
+    return entry
+
+
+def _fetch_fast_tick_quote(symbol: str, interval: str = "5m") -> Dict[str, Any]:
+    """2s fast tick resolver: prefers Angel One live tick + cached candle bucket, else Yahoo chart."""
+    sym = _normalize_chart_symbol(symbol)
+    iv = interval if interval in {"1m", "5m", "15m"} else "5m"
+    feed = get_angel_feed()
+
+    if feed.is_connected():
+        aq = feed.get_spot_ltp(sym)
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            live_px = round(float(aq["ltp"]), 2)
+            base_candle = None
+            prev_close = None
+            cached = _YAHOO_BASE_CACHE.get(f"{sym}|{iv}")
+            if cached:
+                prev_close = cached.get("prev_close")
+                base_candle = cached.get("latest_candle")
+            if base_candle is None:
+                try:
+                    y = _get_yahoo_base_quote(sym, iv)
+                    prev_close = y.get("prev_close")
+                    base_candle = y.get("latest_candle")
+                except Exception:
+                    base_candle = None
+            updated_candle = None
+            if base_candle:
+                updated_candle = dict(base_candle)
+                updated_candle["close"] = live_px
+                updated_candle["high"] = round(max(float(updated_candle["high"]), live_px), 2)
+                updated_candle["low"] = round(min(float(updated_candle["low"]), live_px), 2)
+            return {
+                "symbol": sym,
+                "price": live_px,
+                "prev_close": prev_close,
+                "latest_candle": updated_candle,
+                "price_source": "ANGEL_LIVE",
+                "tick_updated_ist": aq.get("updated_ist"),
+                "tick_age_sec": aq.get("age_sec", 0.0),
+            }
+
+    # Uncache fresh fetch when Angel is offline so Yahoo continues polling live
+    path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range=1d&interval={iv}"
+    data = nno.yahoo_get_json(path, timeout=8)
+    meta, bars = _parse_yahoo_candles(data)
+    if not bars:
+        path = f"/v8/finance/chart/{nno.urllib.parse.quote(sym)}?range=5d&interval={iv}"
+        data = nno.yahoo_get_json(path, timeout=8)
+        meta, bars = _parse_yahoo_candles(data)
+    if not bars:
+        raise nno.OptionsError(f"No bars available for {sym}.")
+    last_price = meta.get("regularMarketPrice")
+    if last_price is None:
+        last_price = bars[-1]["close"]
+    prev_close = meta.get("previousClose") or meta.get("chartPreviousClose")
+    return {
+        "symbol": sym,
+        "price": round(float(last_price), 2),
+        "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+        "latest_candle": bars[-1],
+        "price_source": "FALLBACK_YAHOO",
+        "tick_updated_ist": nno.now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
+        "tick_age_sec": None,
+    }
+
+
+def _active_trades_for_chart(symbol: str, spot_price: float, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return active OPEN trades matching the chart symbol (options map onto ^NSEI spot scale)."""
+    sym = _normalize_chart_symbol(symbol)
+    active: List[Dict[str, Any]] = []
+
+    if sym == "^NSEI":
+        conn = nno.get_db()
+        try:
+            rows = conn.execute("SELECT * FROM option_trades WHERE status = 'OPEN' ORDER BY id").fetchall()
+        finally:
+            conn.close()
+
+        for r in rows:
+            q = _resolve_option_quote(
+                spot_price, int(r["strike"]), r["option_type"],
+                expiry_override=r["expiry"], iv_hint=r["iv_est"],
+            )
+            cur_px = q["ltp"]
+            qty = int(r["qty"])
+            entry_p = float(r["entry_price"])
+            stop_p = float(r["stop_price"])
+            tgt_p = float(r["target_price"])
+            gross = (cur_px - entry_p) * qty
+            chg_live = nno.calculate_fno_round_trip_charges(entry_p, cur_px, qty)["total"]
+            unrl_net = round(gross - chg_live, 2)
+
+            chg_sl = nno.calculate_fno_round_trip_charges(entry_p, stop_p, qty)["total"]
+            chg_tgt = nno.calculate_fno_round_trip_charges(entry_p, tgt_p, qty)["total"]
+            exp_max_loss = round((entry_p - stop_p) * qty + chg_sl, 2)
+            exp_profit = round((tgt_p - entry_p) * qty - chg_tgt, 2)
+
+            delta = abs(float(r["delta_est"] or q["delta"] or 0.50))
+            delta = max(0.25, min(0.85, delta))
+            spot_entry = float(r["spot_at_entry"] or spot_price)
+            sign = 1.0 if r["option_type"] == "CE" else -1.0
+            spot_sl = float(r["spot_sl"]) if r["spot_sl"] else round(spot_entry - sign * ((entry_p - stop_p) / delta), 2)
+            spot_tgt = round(spot_entry + sign * ((tgt_p - entry_p) / delta), 2)
+
+            active.append({
+                "id": r["id"],
+                "mode": "options",
+                "contract": f"NIFTY {r['expiry']} {r['strike']} {r['option_type']}",
+                "option_type": r["option_type"],
+                "strike": r["strike"],
+                "expiry": r["expiry"],
+                "lots": r["lots"],
+                "qty": qty,
+                "entry_price": entry_p,
+                "stop_loss": stop_p,
+                "target_price": tgt_p,
+                "live_price": cur_px,
+                "price_source": q["source"],
+                "price_source_detail": q["source_detail"],
+                "is_estimated": q["is_estimated"],
+                "spot_live": round(spot_price, 2),
+                "spot_entry": round(spot_entry, 2),
+                "spot_sl": round(spot_sl, 2),
+                "spot_target": round(spot_tgt, 2),
+                "chart_entry": round(spot_entry, 2),
+                "chart_sl": round(spot_sl, 2),
+                "chart_target": round(spot_tgt, 2),
+                "chart_scale": "NIFTY SPOT (^NSEI)",
+                "expected_max_loss": exp_max_loss,
+                "expected_profit": exp_profit,
+                "unrealized_net_pnl": unrl_net,
+            })
+    elif not sym.startswith("^"):
+        conn = npt.get_db()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM trades WHERE status = 'OPEN' AND UPPER(symbol) = ? ORDER BY id",
+                (sym,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        eq_src = "ANGEL_LIVE" if (get_angel_feed().is_connected() and get_angel_feed().get_equity_ltp(sym)) else "FALLBACK_YAHOO"
+        for r in rows:
+            qty = int(r["qty"])
+            entry_p = float(r["entry_price"])
+            stop_p = float(r["stop_price"])
+            tgt_p = float(r["target_price"])
+            gross = (spot_price - entry_p) * qty
+            chg_live = npt.calculate_round_trip_charges(entry_p, spot_price, qty, cfg)["total"]
+            unrl_net = round(gross - chg_live, 2)
+
+            chg_sl = npt.calculate_round_trip_charges(entry_p, stop_p, qty, cfg)["total"]
+            chg_tgt = npt.calculate_round_trip_charges(entry_p, tgt_p, qty, cfg)["total"]
+            exp_max_loss = round((entry_p - stop_p) * qty + chg_sl, 2)
+            exp_profit = round((tgt_p - entry_p) * qty - chg_tgt, 2)
+
+            active.append({
+                "id": r["id"],
+                "mode": "equity",
+                "contract": sym,
+                "option_type": None,
+                "strike": None,
+                "expiry": None,
+                "lots": qty,
+                "qty": qty,
+                "entry_price": entry_p,
+                "stop_loss": stop_p,
+                "target_price": tgt_p,
+                "live_price": spot_price,
+                "price_source": eq_src,
+                "price_source_detail": "Angel SmartAPI" if eq_src == "ANGEL_LIVE" else "Yahoo chart quote",
+                "is_estimated": False,
+                "spot_live": round(spot_price, 2),
+                "spot_entry": entry_p,
+                "spot_sl": stop_p,
+                "spot_target": tgt_p,
+                "chart_entry": entry_p,
+                "chart_sl": stop_p,
+                "chart_target": tgt_p,
+                "chart_scale": sym,
+                "expected_max_loss": exp_max_loss,
+                "expected_profit": exp_profit,
+                "unrealized_net_pnl": unrl_net,
+            })
+
+    return active
+
+
+def _read_recent_logs(limit: int = 50) -> List[str]:
+    lines: List[str] = []
+    for fname in ("nifty_options.log", "paper_trader.log"):
+        p = os.path.join(nno.LOG_DIR, fname)
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    tag = "OPT" if "options" in fname else "EQ"
+                    for ln in fh.read().splitlines()[-limit:]:
+                        if ln.strip():
+                            lines.append(f"[{tag}] {ln}")
+            except OSError:
+                pass
+    lines.sort(key=lambda s: s[6:25] if len(s) > 25 else s, reverse=True)
+    return lines[:limit]
+
+
+def _make_option_idea(
+    idea_id: str,
+    status: str,
+    opt_type: str,
+    spot_ref: float,
+    spot_trigger: float,
+    spot_sl: float,
+    strike_mode: str,
+    lot_size: int,
+    cfg: Dict[str, Any],
+    rationale: str,
+) -> Optional[Dict[str, Any]]:
+    strike = nno.select_strike(spot_ref, opt_type, mode=strike_mode)
+    quote = _resolve_option_quote(spot_ref, strike, opt_type)
+    spot_move_sl = abs(spot_ref - spot_sl) if spot_sl else abs(spot_ref * 0.002)
+    try:
+        sized = nno.size_option_trade(quote["ltp"], quote["delta"], spot_move_sl, cfg, lot_size=lot_size)
+    except nno.OptionsError:
+        return None
+    return {
+        "id": idea_id,
+        "mode": "options",
+        "status": status,
+        "title": f"BUY NIFTY {quote['expiry']} {quote['strike']} {opt_type}",
+        "symbol": "^NSEI",
+        "strike": quote["strike"],
+        "option_type": opt_type,
+        "expiry": quote["expiry"],
+        "strike_mode": strike_mode.upper(),
+        "spot_price": round(spot_ref, 2),
+        "spot_trigger": round(spot_trigger, 2),
+        "spot_sl": round(spot_sl, 2),
+        "entry_price": sized["entry"],
+        "stop_loss": sized["stop"],
+        "target_price": sized["target"],
+        "lots": sized["lots"],
+        "lot_size": sized["lot_size"],
+        "qty": sized["qty"],
+        "capital_required": sized["capital_required"],
+        "est_charges": sized["est_charges_rt"],
+        "expected_max_loss_net": sized["expected_max_loss_net"],
+        "expected_profit_net": sized["expected_profit_net"],
+        "rr_ratio": sized["rr"],
+        "iv": quote["iv"],
+        "delta": quote["delta"],
+        "oi": quote.get("oi"),
+        "source": quote["source"],
+        "source_detail": quote["source_detail"],
+        "is_estimated": quote["is_estimated"],
+        "rationale": rationale,
+    }
+
+
+def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[str, Any]:
+    st = nno.market_status(cfg)
+    nsei = nno.fetch_nsei_data(rng="5d", interval="5m")
+    orb = nno.analyze_nifty_orb(nsei, st)
+    feed = get_angel_feed()
+    if feed.is_connected():
+        aq = feed.get_spot_ltp("^NSEI")
+        if aq and aq.get("ltp") and aq["ltp"] > 0:
+            orb["spot"] = round(float(aq["ltp"]), 2)
+    vix = _get_cached_vix()
+    lot_size = int(cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE)
+
+    ideas: List[Dict[str, Any]] = []
+    if orb["option_type"]:
+        opt_type = orb["option_type"]
+        primary = _make_option_idea(
+            f"opt-primary-{opt_type.lower()}",
+            orb["status"],
+            opt_type,
+            orb["spot"],
+            orb["trigger_level"],
+            orb["spot_sl"],
+            strike_mode,
+            lot_size,
+            cfg,
+            f"ORB {orb['status']} at {orb['trigger_time']} (Spot {orb['trigger_spot']:,.2f}). {orb['confirm_note']}.",
+        )
+        if primary:
+            ideas.append(primary)
+
+        alt_mode = "itm1" if strike_mode == "atm" else "atm"
+        alt = _make_option_idea(
+            f"opt-alt-{alt_mode}",
+            "ALT STRIKE",
+            opt_type,
+            orb["spot"],
+            orb["trigger_level"],
+            orb["spot_sl"],
+            alt_mode,
+            lot_size,
+            cfg,
+            f"Alternate {alt_mode.upper()} strike for the same {opt_type} signal (delta & capital trade-off).",
+        )
+        if alt:
+            ideas.append(alt)
+
+        counter = "PE" if opt_type == "CE" else "CE"
+        counter_trig = orb["or_low"] if counter == "PE" else orb["or_high"]
+        c_idea = _make_option_idea(
+            f"opt-counter-{counter.lower()}",
+            "WATCH",
+            counter,
+            orb["spot"],
+            counter_trig,
+            orb["or_mid"],
+            strike_mode,
+            lot_size,
+            cfg,
+            f"Reversal hedge setup if Nifty closes {'below OR Low' if counter == 'PE' else 'above OR High'} ({counter_trig:,.2f}).",
+        )
+        if c_idea:
+            ideas.append(c_idea)
+    else:
+        ce_idea = _make_option_idea(
+            "opt-watch-ce",
+            "WAITING",
+            "CE",
+            orb["spot"],
+            orb["or_high"],
+            orb["or_mid"],
+            strike_mode,
+            lot_size,
+            cfg,
+            f"Bullish trigger if 5m candle closes above OR High {orb['or_high']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+        )
+        pe_idea = _make_option_idea(
+            "opt-watch-pe",
+            "WAITING",
+            "PE",
+            orb["spot"],
+            orb["or_low"],
+            orb["or_mid"],
+            strike_mode,
+            lot_size,
+            cfg,
+            f"Bearish trigger if 5m candle closes below OR Low {orb['or_low']:,.2f}; invalidation OR Mid {orb['or_mid']:,.2f}.",
+        )
+        for item in (ce_idea, pe_idea):
+            if item:
+                ideas.append(item)
+
+    bias = "BULLISH (CE)" if orb["option_type"] == "CE" else ("BEARISH (PE)" if orb["option_type"] == "PE" else "RANGE-BOUND")
+    ema_note = f"Spot {orb['spot']:,.2f} vs EMA-20 {orb['ema20']:,.2f}" if orb.get("ema20") else f"Spot {orb['spot']:,.2f}"
+    summary = (
+        f"Nifty 50 is {bias} | {ema_note} | OR 09:15–09:30: {orb['or_low']:,.2f}–{orb['or_high']:,.2f} "
+        f"(Mid {orb['or_mid']:,.2f}) | India VIX: {vix:.2f}%"
+    )
+    return {
+        "mode": "options",
+        "generated_at": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
+        "insight": {
+            "headline": summary,
+            "orb_status": orb["status"],
+            "spot": orb["spot"],
+            "or_high": orb["or_high"],
+            "or_low": orb["or_low"],
+            "or_mid": orb["or_mid"],
+            "ema20": orb.get("ema20"),
+            "vix": vix,
+            "top_pick": ideas[0]["title"] if ideas else "No affordable setup",
+        },
+        "ideas": ideas,
+    }
+
+
+def _equity_candidate_symbols() -> List[str]:
+    syms: List[str] = []
+    if os.path.isfile(WATCHLIST_PATH):
+        try:
+            with open(WATCHLIST_PATH, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            for h in (doc.get("hits") or [])[:4]:
+                s = str(h.get("symbol") or "").upper()
+                if s and s not in syms:
+                    syms.append(s)
+        except (OSError, ValueError):
+            pass
+    for s in EQUITY_FALLBACK_SYMBOLS:
+        if s not in syms:
+            syms.append(s)
+    return syms[:6]
+
+
+def _build_equity_ideas(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    st = npt.market_status(cfg)
+    candidates = _equity_candidate_symbols()
+    ideas: List[Dict[str, Any]] = []
+
+    for sym in candidates:
+        try:
+            chart = npt.fetch_chart_bars(sym, rng="5d", interval="5m")
+        except Exception:
+            continue
+        bars = chart["bars"]
+        if not bars:
+            continue
+        session_date = st["now"].date() if st["open"] or st["phase"] == "AFTER_CLOSE" else bars[-1]["dt"].date()
+        day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
+        if not day_bars:
+            session_date = bars[-1]["dt"].date()
+            day_bars = [b for b in bars if b["dt"].date() == session_date and npt.MARKET_OPEN <= b["dt"].time() < npt.MARKET_CLOSE]
+        if not day_bars:
+            continue
+
+        or_end_dt = datetime.datetime.combine(session_date, datetime.time(9, 30), tzinfo=npt.IST)
+        or_bars = [b for b in day_bars if b["dt"] < or_end_dt]
+        if not or_bars:
+            continue
+
+        or_high = round(max(b["h"] for b in or_bars), 2)
+        or_low = round(min(b["l"] for b in or_bars), 2)
+        or_mid = round((or_high + or_low) / 2.0, 2)
+        closed_bars = [b for b in day_bars if (b["t"] % 300 == 0) and (b["dt"] + datetime.timedelta(minutes=5) <= st["now"])]
+        after_or = [b for b in closed_bars if b["dt"] >= or_end_dt]
+        trig = next((b for b in after_or if b["c"] > or_high), None)
+
+        last_px = float(chart["price"] or day_bars[-1]["c"])
+        status = "TRIGGERED" if trig else "WAITING"
+        entry_ref = float(trig["c"]) if trig else max(last_px, or_high + npt.nse_tick(or_high))
+        if entry_ref <= or_mid:
+            continue
+        try:
+            sized = npt.size_trade(entry_ref, or_mid, None, cfg)
+        except npt.PaperTraderError:
+            continue
+
+        chg_sl = npt.calculate_round_trip_charges(sized["entry"], sized["stop"], sized["qty"], cfg)["total"]
+        chg_tgt = npt.calculate_round_trip_charges(sized["entry"], sized["target"], sized["qty"], cfg)["total"]
+        exp_max_loss = round((sized["entry"] - sized["stop"]) * sized["qty"] + chg_sl, 2)
+        exp_profit = round((sized["target"] - sized["entry"]) * sized["qty"] - chg_tgt, 2)
+        rr = round((sized["target"] - sized["entry"]) / sized["risk_per_share"], 2)
+
+        trig_note = (
+            f"ORB triggered at {(trig['dt'] + datetime.timedelta(minutes=5)).strftime('%H:%M IST')} @ ₹{trig['c']:,.2f} (> OR High ₹{or_high:,.2f})"
+            if trig
+            else f"Last ₹{last_px:,.2f}; awaiting 5m close > OR High ₹{or_high:,.2f}"
+        )
+        ideas.append({
+            "id": f"eq-{sym}",
+            "mode": "equity",
+            "status": status,
+            "title": f"BUY {sym}",
+            "symbol": sym,
+            "strike": None,
+            "option_type": None,
+            "expiry": None,
+            "spot_price": round(last_px, 2),
+            "spot_trigger": or_high,
+            "spot_sl": or_mid,
+            "entry_price": sized["entry"],
+            "stop_loss": sized["stop"],
+            "target_price": sized["target"],
+            "lots": sized["qty"],
+            "lot_size": 1,
+            "qty": sized["qty"],
+            "capital_required": sized["trade_value"],
+            "est_charges": sized["est_total_charges"],
+            "expected_max_loss_net": exp_max_loss,
+            "expected_profit_net": exp_profit,
+            "rr_ratio": rr,
+            "source": "Yahoo Live",
+            "source_detail": "Yahoo 5m ORB",
+            "is_estimated": False,
+            "rationale": f"{trig_note} | OR ₹{or_low:,.2f}–₹{or_high:,.2f} (Mid ₹{or_mid:,.2f})",
+        })
+
+    ideas.sort(key=lambda x: (0 if x["status"] == "TRIGGERED" else 1, -x["expected_profit_net"]))
+    trig_cnt = sum(1 for i in ideas if i["status"] == "TRIGGERED")
+    return {
+        "mode": "equity",
+        "generated_at": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
+        "insight": {
+            "headline": f"Scanned {len(candidates)} NSE leaders/watchlist names: {trig_cnt} ORB breakouts active, {len(ideas) - trig_cnt} waiting.",
+            "top_pick": ideas[0]["title"] if ideas else "No qualified equity setup",
+        },
+        "ideas": ideas,
+    }
+
+
+def _evaluate_all_exits(cfg: Dict[str, Any], st: Dict[str, Any], spot_hint: Optional[float] = None, symbol_quote_hint: Optional[Tuple[str, float]] = None) -> List[Dict[str, Any]]:
+    """Run SL / Target / flat_by exit checks across open option & equity trades."""
+    closed_trades: List[Dict[str, Any]] = []
+    if st["phase"] in ("PRE_OPEN", "WEEKEND", "HOLIDAY"):
+        return closed_trades
+
+    opt_conn = nno.get_db()
+    try:
+        opt_rows = opt_conn.execute("SELECT * FROM option_trades WHERE status = 'OPEN' ORDER BY id").fetchall()
+        if opt_rows:
+            spot = spot_hint
+            if spot is None:
+                spot = _fetch_fast_tick_quote("^NSEI", "5m")["price"]
+            for r in opt_rows:
+                q = _resolve_option_quote(spot, int(r["strike"]), r["option_type"], expiry_override=r["expiry"], iv_hint=r["iv_est"])
+                cur_px = q["ltp"]
+                reason = None
+                if cur_px <= float(r["stop_price"]):
+                    reason = "STOP"
+                elif cur_px >= float(r["target_price"]):
+                    reason = "TARGET"
+                elif st["past_flat_by"] and (st["open"] or st["phase"] == "AFTER_CLOSE"):
+                    reason = "SQUARE_OFF"
+                if reason:
+                    res = nno.close_option_trade_row(opt_conn, r, cur_px, reason, now_dt=st["now"])
+                    nno.log_event(f"EXIT #{res['id']} [{reason}] @ ₹{res['exit_price']:.2f} ({q['source']}) | Net ₹{res['net_pnl']:+,.2f}")
+                    closed_trades.append({"mode": "options", **res})
+    finally:
+        opt_conn.close()
+
+    eq_conn = npt.get_db()
+    try:
+        eq_rows = eq_conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id").fetchall()
+        for r in eq_rows:
+            sym = str(r["symbol"]).upper()
+            if symbol_quote_hint and symbol_quote_hint[0] == sym:
+                live_px = symbol_quote_hint[1]
+            else:
+                try:
+                    live_px = _fetch_fast_tick_quote(sym, "5m")["price"]
+                except Exception:
+                    continue
+            reason = None
+            if live_px <= float(r["stop_price"]):
+                reason = "STOP"
+            elif live_px >= float(r["target_price"]):
+                reason = "TARGET"
+            elif st["past_flat_by"] and (st["open"] or st["phase"] == "AFTER_CLOSE"):
+                reason = "SQUARE_OFF"
+            if reason:
+                res = npt.close_trade_record(eq_conn, r, live_px, reason, cfg, now_dt=st["now"])
+                npt.log_event(f"EXIT #{res['id']} {sym} [{reason}] @ ₹{res['exit_price']:.2f} | Net ₹{res['net_pnl']:+,.2f}")
+                closed_trades.append({"mode": "equity", **res})
+    finally:
+        eq_conn.close()
+
+    return closed_trades
+
+
+def _build_pnl_payload(cfg: Dict[str, Any], st: Dict[str, Any], spot_hint: Optional[float] = None, symbol_quote_hint: Optional[Tuple[str, float]] = None) -> Dict[str, Any]:
+    risk = _combined_risk_summary(cfg, st["today"])
+    opt_conn = nno.get_db()
+    eq_conn = npt.get_db()
+    try:
+        opt_rows = opt_conn.execute("SELECT * FROM option_trades ORDER BY id DESC").fetchall()
+        eq_rows = eq_conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()
+    finally:
+        opt_conn.close()
+        eq_conn.close()
+
+    open_trades: List[Dict[str, Any]] = []
+    closed_trades: List[Dict[str, Any]] = []
+
+    has_open_opt = any(r["status"] == "OPEN" for r in opt_rows)
+    spot = spot_hint
+    if has_open_opt and spot is None:
+        try:
+            spot = _fetch_fast_tick_quote("^NSEI", "5m")["price"]
+        except Exception:
+            spot = None
+
+    for r in opt_rows:
+        contract = f"NIFTY {r['expiry']} {r['strike']} {r['option_type']}"
+        if r["status"] == "OPEN":
+            live_px, src, src_detail, is_est = (None, "Unavailable", "", True)
+            unrl_gross, unrl_net = (0.0, 0.0)
+            if spot is not None:
+                q = _resolve_option_quote(spot, int(r["strike"]), r["option_type"], expiry_override=r["expiry"], iv_hint=r["iv_est"])
+                live_px = q["ltp"]
+                src = q["source"]
+                src_detail = q["source_detail"]
+                is_est = q["is_estimated"]
+                qty = int(r["qty"])
+                unrl_gross = round((live_px - float(r["entry_price"])) * qty, 2)
+                chg = nno.calculate_fno_round_trip_charges(float(r["entry_price"]), live_px, qty)["total"]
+                unrl_net = round(unrl_gross - chg, 2)
+            open_trades.append({
+                "id": r["id"], "mode": "options", "symbol": "^NSEI", "contract": contract,
+                "strike": r["strike"], "option_type": r["option_type"], "expiry": r["expiry"],
+                "lots": r["lots"], "qty": r["qty"],
+                "entry_price": r["entry_price"], "stop_loss": r["stop_price"], "target_price": r["target_price"],
+                "live_price": live_px, "price_source": src, "price_source_detail": src_detail, "is_estimated": is_est,
+                "spot_at_entry": r["spot_at_entry"], "spot_live": spot, "spot_sl": r["spot_sl"],
+                "unrealized_gross_pnl": unrl_gross, "unrealized_net_pnl": unrl_net,
+                "risk_inr": r["risk_inr"], "opened_at": r["opened_at"], "notes": r["notes"],
+            })
+        else:
+            closed_trades.append({
+                "id": r["id"], "mode": "options", "symbol": "^NSEI", "contract": contract,
+                "lots": r["lots"], "qty": r["qty"],
+                "entry_price": r["entry_price"], "exit_price": r["exit_price"],
+                "exit_reason": r["exit_reason"], "total_charges": r["total_charges"],
+                "gross_pnl": r["gross_pnl"], "net_pnl": r["net_pnl"],
+                "opened_at": r["opened_at"], "closed_at": r["closed_at"],
+            })
+
+    for r in eq_rows:
+        sym = str(r["symbol"]).upper()
+        if r["status"] == "OPEN":
+            live_px, src, src_detail, is_est = (None, "Unavailable", "", False)
+            unrl_gross, unrl_net = (0.0, 0.0)
+            try:
+                if symbol_quote_hint and symbol_quote_hint[0] == sym:
+                    live_px = symbol_quote_hint[1]
+                    src = "ANGEL_LIVE" if get_angel_feed().is_connected() else "Yahoo Live"
+                    src_detail = "Angel SmartAPI" if src == "ANGEL_LIVE" else "Yahoo chart quote"
+                else:
+                    q_eq = _fetch_fast_tick_quote(sym, "5m")
+                    live_px = q_eq["price"]
+                    src = q_eq.get("price_source") or "Yahoo Live"
+                    src_detail = "Angel SmartAPI" if src == "ANGEL_LIVE" else "Yahoo chart quote"
+                if live_px is not None:
+                    qty = int(r["qty"])
+                    unrl_gross = round((live_px - float(r["entry_price"])) * qty, 2)
+                    chg = npt.calculate_round_trip_charges(float(r["entry_price"]), live_px, qty, cfg)["total"]
+                    unrl_net = round(unrl_gross - chg, 2)
+            except Exception:
+                pass
+            open_trades.append({
+                "id": r["id"], "mode": "equity", "symbol": sym, "contract": sym,
+                "strike": None, "option_type": None, "expiry": None,
+                "lots": r["qty"], "qty": r["qty"],
+                "entry_price": r["entry_price"], "stop_loss": r["stop_price"], "target_price": r["target_price"],
+                "live_price": live_px, "price_source": src, "price_source_detail": src_detail, "is_estimated": is_est,
+                "spot_at_entry": r["entry_price"], "spot_live": live_px, "spot_sl": r["stop_price"],
+                "unrealized_gross_pnl": unrl_gross, "unrealized_net_pnl": unrl_net,
+                "risk_inr": r["risk_inr"], "opened_at": r["opened_at"], "notes": r["notes"],
+            })
+        else:
+            closed_trades.append({
+                "id": r["id"], "mode": "equity", "symbol": sym, "contract": sym,
+                "lots": r["qty"], "qty": r["qty"],
+                "entry_price": r["entry_price"], "exit_price": r["exit_price"],
+                "exit_reason": r["exit_reason"], "total_charges": r["total_charges"],
+                "gross_pnl": r["gross_pnl"], "net_pnl": r["net_pnl"],
+                "opened_at": r["opened_at"], "closed_at": r["closed_at"],
+            })
+
+    real_gross = round(sum(float(t["gross_pnl"] or 0.0) for t in closed_trades), 2)
+    total_chg = round(sum(float(t["total_charges"] or 0.0) for t in closed_trades), 2)
+    real_net = round(sum(float(t["net_pnl"] or 0.0) for t in closed_trades), 2)
+    unrl_net_sum = round(sum(float(t["unrealized_net_pnl"] or 0.0) for t in open_trades), 2)
+    wins = sum(1 for t in closed_trades if float(t["net_pnl"] or 0.0) > 0)
+    win_rate = round(100.0 * wins / len(closed_trades), 1) if closed_trades else 0.0
+
+    return {
+        "open_trades": open_trades,
+        "closed_trades": closed_trades,
+        "summary": {
+            "realized_gross_pnl": real_gross,
+            "total_charges": total_chg,
+            "realized_net_pnl": real_net,
+            "unrealized_net_pnl": unrl_net_sum,
+            "win_rate": win_rate,
+            "open_count": len(open_trades),
+            "closed_count": len(closed_trades),
+            "daily_risk_used": risk["committed_risk"],
+            "max_daily_loss_inr": risk["max_daily_loss_inr"],
+            "remaining_daily_risk": risk["remaining_risk"],
+            "available_capital": risk["available_capital"],
+        },
+        "logs": _read_recent_logs(60),
+    }
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Routes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/status")
+def api_status():
+    try:
+        cfg = nno.load_config()
+        st = nno.market_status(cfg)
+        risk = _combined_risk_summary(cfg, st["today"])
+        angel_st = get_angel_feed().status()
+        return {
+            "data_source": angel_st["data_source"],
+            "connected": angel_st["connected"],
+            "last_tick_ist": angel_st["last_tick_ist"],
+            "angel_feed": angel_st,
+            "market": {
+                "open": st["open"],
+                "phase": st["phase"],
+                "reason": st["reason"],
+                "now_ist": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
+                "today": st["today"],
+                "can_enter": st["can_enter"],
+                "past_cutoff": st["past_cutoff"],
+                "past_flat_by": st["past_flat_by"],
+            },
+            "config": {
+                "capital_inr": risk["capital_inr"],
+                "max_loss_per_trade_inr": risk["max_loss_per_trade_inr"],
+                "max_daily_loss_inr": risk["max_daily_loss_inr"],
+                "max_position_pct": float(cfg.get("max_position_pct", 100.0)),
+                "no_entries_after": st["no_entries_after"],
+                "flat_by": st["flat_by"],
+                "nifty_lot_size": int(cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE),
+            },
+            "risk": risk,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/live-tick")
+def api_live_tick(
+    symbol: str = Query("^NSEI"),
+    interval: str = Query("5m"),
+    auto_exit: int = Query(1),
+):
+    """Fast 2s tick endpoint: live price, latest candle, MTM P&L, and instant SL/Target/flat_by exits."""
+    try:
+        cfg = nno.load_config()
+        st = nno.market_status(cfg)
+        tick = _fetch_fast_tick_quote(symbol, interval=interval)
+        sym = tick["symbol"]
+        px = tick["price"]
+
+        spot_hint = px if sym == "^NSEI" else None
+        sym_hint = (sym, px)
+        newly_closed = _evaluate_all_exits(cfg, st, spot_hint=spot_hint, symbol_quote_hint=sym_hint) if auto_exit else []
+
+        pnl = _build_pnl_payload(cfg, st, spot_hint=spot_hint, symbol_quote_hint=sym_hint)
+        risk = _combined_risk_summary(cfg, st["today"])
+        active_trades = _active_trades_for_chart(sym, px, cfg)
+        angel_st = get_angel_feed().status()
+
+        return {
+            "symbol": sym,
+            "interval": interval,
+            "price": px,
+            "price_source": tick.get("price_source") or "FALLBACK_YAHOO",
+            "data_source": angel_st["data_source"],
+            "connected": angel_st["connected"],
+            "last_tick_ist": angel_st["last_tick_ist"] or tick.get("tick_updated_ist"),
+            "tick_age_sec": tick.get("tick_age_sec") if tick.get("tick_age_sec") is not None else angel_st.get("tick_age_sec"),
+            "angel_feed": angel_st,
+            "prev_close": tick["prev_close"],
+            "latest_candle": tick["latest_candle"],
+            "updated_at_ist": st["now"].strftime("%H:%M:%S IST"),
+            "updated_epoch_ms": int(time.time() * 1000),
+            "market": {
+                "open": st["open"],
+                "phase": st["phase"],
+                "reason": st["reason"],
+                "now_ist": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
+                "today": st["today"],
+                "can_enter": st["can_enter"],
+                "past_cutoff": st["past_cutoff"],
+                "past_flat_by": st["past_flat_by"],
+            },
+            "risk": risk,
+            "active_trades": active_trades,
+            "pnl": pnl,
+            "newly_closed": newly_closed,
+        }
+    except (nno.OptionsError, npt.PaperTraderError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/option-ltp")
+def api_get_option_ltp():
+    conn = nno.get_db()
+    try:
+        _ensure_ltp_table(conn)
+        rows = conn.execute("SELECT * FROM option_ltp_feeds ORDER BY updated_at DESC").fetchall()
+        return {"feeds": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.post("/api/option-ltp")
+def api_set_option_ltp(req: OptionLtpRequest):
+    if req.ltp <= 0:
+        raise HTTPException(status_code=400, detail="ltp must be greater than 0.")
+    ltp_r = nno.round_option_tick(float(req.ltp), "nearest")
+    now_str = nno.now_ist().strftime("%Y-%m-%d %H:%M:%S IST")
+
+    strike = req.strike
+    opt_type = req.option_type
+    expiry = req.expiry
+
+    if req.trade_id is not None and (not strike or not opt_type):
+        conn = nno.get_db()
+        try:
+            row = conn.execute("SELECT * FROM option_trades WHERE id = ?", (req.trade_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Option trade #{req.trade_id} not found.")
+            strike = int(row["strike"])
+            opt_type = row["option_type"]
+            expiry = row["expiry"]
+        finally:
+            conn.close()
+
+    if not strike or not opt_type:
+        raise HTTPException(status_code=400, detail="Provide strike + option_type (CE/PE) or trade_id.")
+    opt_type = opt_type.upper()
+    if opt_type not in ("CE", "PE"):
+        raise HTTPException(status_code=400, detail="option_type must be CE or PE.")
+    expiry = expiry or nno.next_nifty_expiry().strftime("%d-%b-%Y")
+
+    spot_ref = None
+    try:
+        spot_ref = _fetch_fast_tick_quote("^NSEI", "5m")["price"]
+    except Exception:
+        pass
+
+    key = _contract_key(expiry, strike, opt_type)
+    src = (req.source or "MANUAL_LTP").strip() or "MANUAL_LTP"
+    conn = nno.get_db()
+    try:
+        _ensure_ltp_table(conn)
+        conn.execute(
+            """
+            INSERT INTO option_ltp_feeds (contract_key, expiry, strike, option_type, ltp, spot_ref, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(contract_key) DO UPDATE SET
+                ltp = excluded.ltp,
+                spot_ref = excluded.spot_ref,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (key, expiry, int(strike), opt_type, ltp_r, spot_ref, src, now_str),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _IDEAS_CACHE.clear()
+    nno.log_event(f"SYNCED OPTION LTP: NIFTY {expiry} {strike} {opt_type} = ₹{ltp_r:.2f} ({src})")
+    return {
+        "contract_key": key,
+        "expiry": expiry,
+        "strike": int(strike),
+        "option_type": opt_type,
+        "ltp": ltp_r,
+        "spot_ref": spot_ref,
+        "source": src,
+        "updated_at": now_str,
+    }
+
+
+@app.delete("/api/option-ltp")
+def api_clear_option_ltp(
+    strike: Optional[int] = Query(None),
+    option_type: Optional[str] = Query(None),
+    expiry: Optional[str] = Query(None),
+):
+    conn = nno.get_db()
+    try:
+        _ensure_ltp_table(conn)
+        if strike and option_type:
+            exp = expiry or nno.next_nifty_expiry().strftime("%d-%b-%Y")
+            conn.execute("DELETE FROM option_ltp_feeds WHERE contract_key = ?", (_contract_key(exp, strike, option_type),))
+        else:
+            conn.execute("DELETE FROM option_ltp_feeds")
+        conn.commit()
+    finally:
+        conn.close()
+    _IDEAS_CACHE.clear()
+    return {"cleared": True}
+
+
+@app.post("/api/ltp/sync")
+def api_ltp_sync(req: OptionLtpRequest):
+    return api_set_option_ltp(req)
+
+
+@app.get("/api/chart")
+def api_chart(
+    symbol: str = Query("^NSEI"),
+    interval: str = Query("5m"),
+    range: str = Query("1d"),
+):
+    try:
+        cfg = nno.load_config()
+        chart = _fetch_chart_series(symbol, interval=interval, rng=range)
+        chart["active_trades"] = _active_trades_for_chart(symbol, chart["price"], cfg)
+        chart["updated_at_ist"] = nno.now_ist().strftime("%H:%M:%S IST")
+        chart["updated_epoch_ms"] = int(time.time() * 1000)
+        return chart
+    except (nno.OptionsError, npt.PaperTraderError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/ideas")
+def api_ideas(
+    mode: str = Query("options"),
+    strike_mode: str = Query("atm"),
+    refresh: int = Query(0),
+):
+    m = mode.lower()
+    if m not in ("options", "equity"):
+        raise HTTPException(status_code=400, detail="mode must be 'options' or 'equity'")
+    sm = strike_mode.lower() if strike_mode.lower() in ("atm", "itm1") else "atm"
+    cache_key = f"{m}:{sm}"
+
+    now_ts = time.time()
+    if not refresh and cache_key in _IDEAS_CACHE:
+        ts, cached = _IDEAS_CACHE[cache_key]
+        if now_ts - ts < _CACHE_TTL_SEC:
+            return cached
+
+    try:
+        cfg = nno.load_config()
+        if refresh and m == "options":
+            _fetch_nse_chain_cached(force=True)
+        payload = _build_options_ideas(cfg, strike_mode=sm) if m == "options" else _build_equity_ideas(cfg)
+        _IDEAS_CACHE[cache_key] = (now_ts, payload)
+        return payload
+    except (nno.OptionsError, npt.PaperTraderError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/trade/execute")
+def api_trade_execute(req: ExecuteTradeRequest):
+    cfg = nno.load_config()
+    st = nno.market_status(cfg)
+    mode = req.mode.lower().strip()
+    if mode not in ("options", "equity"):
+        raise HTTPException(status_code=400, detail="mode must be 'options' or 'equity'")
+
+    if not req.force:
+        if not st["open"]:
+            raise HTTPException(status_code=400, detail=f"Cannot open trade: {st['reason']} (enable Simulate After-Hours if testing closed market).")
+        if st["past_cutoff"]:
+            raise HTTPException(status_code=400, detail=f"Cannot enter after cutoff {st['no_entries_after']} IST.")
+
+    if req.lots_or_qty <= 0:
+        raise HTTPException(status_code=400, detail="lots_or_qty must be positive.")
+
+    risk_summary = _combined_risk_summary(cfg, st["today"])
+    if risk_summary["breached"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Daily loss limit breached: realized loss ₹{risk_summary['realized_loss']:,.2f} >= ₹{risk_summary['max_daily_loss_inr']:,.2f}.",
+        )
+
+    if mode == "options":
+        if not req.strike or not req.option_type:
+            raise HTTPException(status_code=400, detail="Options trade requires strike and option_type (CE or PE).")
+        opt_type = req.option_type.upper()
+        if opt_type not in ("CE", "PE"):
+            raise HTTPException(status_code=400, detail="option_type must be CE or PE.")
+
+        lot_size = int(req.lot_size or cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE)
+        nsei = nno.fetch_nsei_data(rng="5d", interval="5m")
+        spot = nsei["spot"]
+        feed = get_angel_feed()
+        if feed.is_connected():
+            aq = feed.get_spot_ltp("^NSEI")
+            if aq and aq.get("ltp") and aq["ltp"] > 0:
+                spot = round(float(aq["ltp"]), 2)
+        orb = nno.analyze_nifty_orb(nsei, st)
+        quote = _resolve_option_quote(spot, req.strike, opt_type, expiry_override=req.expiry)
+
+        raw_entry = quote["ltp"] if req.order_type.upper() == "MARKET" or not req.entry_price else float(req.entry_price)
+        try:
+            sized = nno.size_option_trade(
+                raw_entry, quote["delta"], None, cfg,
+                lot_size=lot_size, custom_sl=req.stop_loss,
+                custom_target=req.target_price, custom_lots=req.lots_or_qty,
+            )
+        except nno.OptionsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if risk_summary["committed_risk"] + sized["expected_max_loss_net"] > risk_summary["max_daily_loss_inr"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Daily loss guard blocked: committed risk ₹{risk_summary['committed_risk']:,.2f} + "
+                    f"new risk ₹{sized['expected_max_loss_net']:,.2f} > limit ₹{risk_summary['max_daily_loss_inr']:,.2f}."
+                ),
+            )
+        if sized["capital_required"] > risk_summary["available_capital"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Capital guard blocked: required ₹{sized['capital_required']:,.2f} > "
+                    f"available capital ₹{risk_summary['available_capital']:,.2f}."
+                ),
+            )
+
+        opened_at = st["now"].strftime("%Y-%m-%d %H:%M:%S IST")
+        expiry = req.expiry or quote["expiry"]
+        conn = nno.get_db()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO option_trades (
+                    expiry, strike, option_type, lots, lot_size, qty,
+                    entry_price, stop_price, target_price,
+                    spot_at_entry, spot_trigger, spot_sl, delta_est, iv_est, premium_source,
+                    status, buy_charges, total_charges, risk_inr, opened_at, trade_date, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    expiry, int(req.strike), opt_type, sized["lots"], sized["lot_size"], sized["qty"],
+                    sized["entry"], sized["stop"], sized["target"],
+                    spot, orb.get("trigger_level") or spot, orb.get("or_mid"),
+                    quote["delta"], quote["iv"], f"UI {req.order_type.upper()} ({quote['source']})",
+                    sized["buy_charges"], sized["buy_charges"], sized["expected_max_loss_net"],
+                    opened_at, st["today"], req.notes or "",
+                ),
+            )
+            conn.commit()
+            tid = cur.lastrowid
+        finally:
+            conn.close()
+
+        msg = (
+            f"PAPER OPTION BUY #{tid}: NIFTY {expiry} {req.strike} {opt_type} "
+            f"{sized['lots']}L ({sized['qty']}Q) @ ₹{sized['entry']:.2f} ({quote['source']}) | "
+            f"SL ₹{sized['stop']:.2f} | TGT ₹{sized['target']:.2f}"
+        )
+        nno.log_event(msg)
+        nno.send_telegram(cfg, msg)
+        return {
+            "id": tid,
+            "mode": "options",
+            "contract": f"NIFTY {expiry} {req.strike} {opt_type}",
+            "lots": sized["lots"],
+            "lot_size": sized["lot_size"],
+            "qty": sized["qty"],
+            "entry_price": sized["entry"],
+            "stop_loss": sized["stop"],
+            "target_price": sized["target"],
+            "price_source": quote["source"],
+            "is_estimated": quote["is_estimated"],
+            "capital_required": sized["capital_required"],
+            "est_charges": sized["est_charges_rt"],
+            "expected_max_loss_net": sized["expected_max_loss_net"],
+            "expected_profit_net": sized["expected_profit_net"],
+            "opened_at": opened_at,
+        }
+
+    # Equity execution
+    sym = npt.normalize_symbol(req.symbol)
+    if req.order_type.upper() == "MARKET" or not req.entry_price:
+        tick = _fetch_fast_tick_quote(sym, "5m")
+        raw_entry = float(tick["price"])
+    else:
+        raw_entry = float(req.entry_price)
+
+    try:
+        sized = npt.size_trade(raw_entry, req.stop_loss, req.target_price, cfg, custom_qty=req.lots_or_qty)
+    except npt.PaperTraderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if risk_summary["committed_risk"] + sized["risk_inr"] > risk_summary["max_daily_loss_inr"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Daily loss guard blocked: committed risk ₹{risk_summary['committed_risk']:,.2f} + "
+                f"new risk ₹{sized['risk_inr']:,.2f} > limit ₹{risk_summary['max_daily_loss_inr']:,.2f}."
+            ),
+        )
+    if sized["trade_value"] > risk_summary["available_capital"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Capital guard blocked: order ₹{sized['trade_value']:,.2f} > "
+                f"available capital ₹{risk_summary['available_capital']:,.2f}."
+            ),
+        )
+
+    opened_at = st["now"].strftime("%Y-%m-%d %H:%M:%S IST")
+    conn = npt.get_db()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO trades (
+                symbol, side, qty, entry_price, stop_price, target_price,
+                status, buy_charges, total_charges, risk_inr,
+                opened_at, trade_date, notes
+            ) VALUES (?, 'BUY', ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sym, sized["qty"], sized["entry"], sized["stop"], sized["target"],
+                sized["buy_charges"], sized["buy_charges"], sized["risk_inr"],
+                opened_at, st["today"], req.notes or "",
+            ),
+        )
+        conn.commit()
+        tid = cur.lastrowid
+    finally:
+        conn.close()
+
+    msg = f"PAPER BUY #{tid}: {sized['qty']} {sym} @ ₹{sized['entry']:.2f} | SL ₹{sized['stop']:.2f} | TGT ₹{sized['target']:.2f}"
+    npt.log_event(msg)
+    npt.send_telegram(cfg, msg)
+    return {
+        "id": tid,
+        "mode": "equity",
+        "contract": sym,
+        "qty": sized["qty"],
+        "entry_price": sized["entry"],
+        "stop_loss": sized["stop"],
+        "target_price": sized["target"],
+        "capital_required": sized["trade_value"],
+        "est_charges": sized["est_total_charges"],
+        "expected_max_loss_net": sized["risk_inr"],
+        "opened_at": opened_at,
+    }
+
+
+@app.post("/api/trade/close")
+def api_trade_close(req: CloseTradeRequest):
+    cfg = nno.load_config()
+    mode = req.mode.lower().strip()
+    if mode == "options":
+        conn = nno.get_db()
+        try:
+            row = conn.execute("SELECT * FROM option_trades WHERE id = ?", (req.id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Option trade #{req.id} not found.")
+            if row["status"] != "OPEN":
+                raise HTTPException(status_code=400, detail=f"Option trade #{req.id} is already CLOSED.")
+            exit_px = req.exit_price
+            if exit_px is None:
+                spot = _fetch_fast_tick_quote("^NSEI", "5m")["price"]
+                q = _resolve_option_quote(spot, int(row["strike"]), row["option_type"], expiry_override=row["expiry"], iv_hint=row["iv_est"])
+                exit_px = q["ltp"]
+            res = nno.close_option_trade_row(conn, row, exit_px, req.reason)
+        finally:
+            conn.close()
+        nno.log_event(f"CLOSED OPTION #{res['id']} [{res['reason']}] @ ₹{res['exit_price']:.2f} | Net ₹{res['net_pnl']:+,.2f}")
+        return {"mode": "options", **res}
+
+    if mode == "equity":
+        conn = npt.get_db()
+        try:
+            row = conn.execute("SELECT * FROM trades WHERE id = ?", (req.id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Equity trade #{req.id} not found.")
+            if row["status"] != "OPEN":
+                raise HTTPException(status_code=400, detail=f"Equity trade #{req.id} is already CLOSED.")
+            exit_px = req.exit_price
+            if exit_px is None:
+                exit_px = _fetch_fast_tick_quote(row["symbol"], "5m")["price"]
+            res = npt.close_trade_record(conn, row, exit_px, req.reason, cfg)
+        finally:
+            conn.close()
+        npt.log_event(f"CLOSED #{res['id']} {res['symbol']} [{res['reason']}] @ ₹{res['exit_price']:.2f} | Net ₹{res['net_pnl']:+,.2f}")
+        return {"mode": "equity", **res}
+
+    raise HTTPException(status_code=400, detail="mode must be 'options' or 'equity'")
+
+
+@app.post("/api/monitor/check")
+def api_monitor_check():
+    cfg = nno.load_config()
+    st = nno.market_status(cfg)
+    closed_trades = _evaluate_all_exits(cfg, st)
+    risk = _combined_risk_summary(cfg, st["today"])
+    return {
+        "checked_at": st["now"].strftime("%Y-%m-%d %H:%M:%S IST"),
+        "market_phase": st["phase"],
+        "closed_trades": closed_trades,
+        "open_count": int(risk["options_open_count"] + risk["equity_open_count"]),
+    }
+
+
+@app.get("/api/pnl")
+def api_pnl():
+    cfg = nno.load_config()
+    st = nno.market_status(cfg)
+    return _build_pnl_payload(cfg, st)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8055)

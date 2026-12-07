@@ -1,0 +1,42 @@
+{
+  "budget": 5000,
+  "cash_buffer_pct": 10,
+  "max_position_pct": 100,
+  "max_order_usd": 4000,
+  "min_order_usd": 5,
+  "max_loss_per_trade_usd": 50,
+  "max_daily_loss_usd": 150,
+  "max_trades_per_day": 3,
+  "max_orders_per_day": 10,
+  "min_reward_risk": 1.0,
+  "require_stop": true,
+  "no_entries_before": "09:45",
+  "no_entries_after": "15:00",
+  "flat_by": "15:10",
+  "fractional": false,
+  "broker": "alpaca",
+  "paper": true,
+  "blocked": [],
+  "allow_options": false,
+  "allow_margin": false,
+  "allow_short": false,
+  "pdt_guard": false,
+  "sec_user_agent": "Trading Agent user@example.com",
+  "capital_inr": 200000,
+  "max_loss_per_trade_inr": 2000,
+  "max_daily_loss_inr": 4000,
+  "market": "NSE",
+  "currency": "INR",
+  "charges_inr": {
+    "brokerage_flat": 20,
+    "stt_sell_pct": 0.025,
+    "exchange_txn_pct": 0.00335,
+    "sebi_pct": 0.0001,
+    "stamp_buy_pct": 0.015,
+    "gst_pct": 18
+  },
+  "notify": {
+    "telegram_bot_token": "",
+    "telegram_chat_id": ""
+  }
+}

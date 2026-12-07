@@ -1,0 +1,346 @@
+import React, { useEffect, useState } from 'react'
+import { AlertTriangle, Check, Minus, Plus, ShieldCheck, X } from 'lucide-react'
+import { estimateEquityCharges, estimateFnoCharges, formatINR } from '../utils/format'
+
+export default function OrderTicketModal({
+  idea,
+  status,
+  onClose,
+  onExecute,
+  onSyncLtp,
+  submitting,
+  error,
+}) {
+  const isOptions = idea?.mode === 'options'
+  const lotSize = idea?.lot_size || status?.config?.nifty_lot_size || 75
+
+  const [orderType, setOrderType] = useState('MARKET')
+  const [entryPrice, setEntryPrice] = useState('')
+  const [stopLoss, setStopLoss] = useState('')
+  const [targetPrice, setTargetPrice] = useState('')
+  const [lotsOrQty, setLotsOrQty] = useState(1)
+  const [forceAfterHours, setForceAfterHours] = useState(false)
+  const [syncLtpDraft, setSyncLtpDraft] = useState('')
+
+  useEffect(() => {
+    if (!idea) return
+    setOrderType('MARKET')
+    setEntryPrice(String(idea.entry_price ?? ''))
+    setStopLoss(String(idea.stop_loss ?? ''))
+    setTargetPrice(String(idea.target_price ?? ''))
+    setLotsOrQty(Number(isOptions ? idea.lots : idea.qty) || 1)
+    setForceAfterHours(false)
+    setSyncLtpDraft('')
+  }, [idea, isOptions])
+
+  if (!idea) return null
+
+  const entryNum = Number(orderType === 'MARKET' ? idea.entry_price : entryPrice) || 0
+  const slNum = Number(stopLoss) || 0
+  const tgtNum = Number(targetPrice) || 0
+  const qty = isOptions ? Math.max(1, Number(lotsOrQty) || 1) * lotSize : Math.max(1, Number(lotsOrQty) || 1)
+
+  const capitalReq = entryNum * qty
+  const chgSL = isOptions
+    ? estimateFnoCharges(entryNum, Math.max(0.05, slNum), qty)
+    : estimateEquityCharges(entryNum, Math.max(0.05, slNum), qty)
+  const chgTgt = isOptions
+    ? estimateFnoCharges(entryNum, Math.max(0.05, tgtNum), qty)
+    : estimateEquityCharges(entryNum, Math.max(0.05, tgtNum), qty)
+
+  const riskPts = Math.max(0, entryNum - slNum)
+  const rewardPts = Math.max(0, tgtNum - entryNum)
+  const expectedLossNet = riskPts * qty + chgSL
+  const expectedProfitNet = rewardPts * qty - chgTgt
+  const rr = riskPts > 0 ? (rewardPts / riskPts).toFixed(2) : '0.00'
+
+  const maxDaily = status?.config?.max_daily_loss_inr ?? 4000
+  const usedDaily = status?.risk?.committed_risk ?? 0
+  const dailyProjected = usedDaily + expectedLossNet
+  const dailyExceeded = dailyProjected > maxDaily
+  const availCap = status?.risk?.available_capital ?? 200000
+  const capExceeded = capitalReq > availCap
+  const marketClosedOrCutoff = !status?.market?.can_enter
+
+  const handleSubmit = (e) => {
+    e.preventDefault()
+    onExecute({
+      mode: idea.mode,
+      symbol: idea.symbol,
+      strike: idea.strike,
+      option_type: idea.option_type,
+      expiry: idea.expiry,
+      order_type: orderType,
+      entry_price: orderType === 'MARKET' ? idea.entry_price : entryNum,
+      stop_loss: slNum,
+      target_price: tgtNum,
+      lots_or_qty: Number(lotsOrQty) || 1,
+      lot_size: isOptions ? lotSize : 1,
+      force: forceAfterHours,
+      notes: `UI ${orderType} ticket`,
+    })
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+      <div className="w-full max-w-md rounded-xl border border-[#1E2636] bg-[#121722] shadow-2xl overflow-hidden">
+        {/* Modal Header */}
+        <div className="flex items-center justify-between border-b border-[#1E2636] px-4 py-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-400">
+                Paper Order Ticket • {isOptions ? 'Nifty Options' : 'NSE Cash Equity'}
+              </span>
+              {isOptions && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border ${
+                    idea.is_estimated
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                      : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  }`}
+                >
+                  {idea.source}
+                </span>
+              )}
+            </div>
+            <h3 className="text-sm font-semibold text-slate-100 mt-0.5">{idea.title}</h3>
+          </div>
+          <button
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-[#1E2636] hover:text-slate-100 transition cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-4 space-y-3.5">
+          {/* Quick Sync Live Option LTP inside Ticket */}
+          {isOptions && (
+            <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-2.5 flex items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-400">
+                {idea.is_estimated ? (
+                  <span>Showing <strong className="text-amber-300">EST (BS)</strong>. Sync real NSE/broker LTP:</span>
+                ) : (
+                  <span>Synced <strong className="text-emerald-300">{idea.source}</strong>:</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  step="0.05"
+                  placeholder="Real LTP ₹"
+                  value={syncLtpDraft}
+                  onChange={(e) => setSyncLtpDraft(e.target.value)}
+                  className="w-24 rounded border border-[#1E2636] bg-[#121722] px-2 py-1 text-xs font-mono-num text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={!syncLtpDraft || Number(syncLtpDraft) <= 0}
+                  onClick={async () => {
+                    const val = Number(syncLtpDraft)
+                    await onSyncLtp({
+                      strike: idea.strike,
+                      option_type: idea.option_type,
+                      expiry: idea.expiry,
+                      ltp: val,
+                    })
+                    setEntryPrice(String(val))
+                    setSyncLtpDraft('')
+                  }}
+                  className="inline-flex items-center gap-1 rounded bg-sky-500/20 hover:bg-sky-500/35 disabled:opacity-40 border border-sky-500/40 px-2 py-1 text-[11px] font-semibold text-sky-300 cursor-pointer"
+                >
+                  <Check className="h-3 w-3" />
+                  Sync
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Market vs Custom Price */}
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Order Price Mode</label>
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-[#1E2636] bg-[#0B0E14] p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderType('MARKET')
+                  setEntryPrice(String(idea.entry_price))
+                }}
+                className={`py-1.5 text-xs font-medium rounded-md transition cursor-pointer ${
+                  orderType === 'MARKET'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Market ({formatINR(idea.entry_price)})
+              </button>
+              <button
+                type="button"
+                onClick={() => setOrderType('LIMIT')}
+                className={`py-1.5 text-xs font-medium rounded-md transition cursor-pointer ${
+                  orderType === 'LIMIT'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Custom Limit Price
+              </button>
+            </div>
+          </div>
+
+          {/* Entry, SL, Target */}
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Entry (₹)</label>
+              <input
+                type="number"
+                step="0.05"
+                value={orderType === 'MARKET' ? idea.entry_price : entryPrice}
+                disabled={orderType === 'MARKET'}
+                onChange={(e) => setEntryPrice(e.target.value)}
+                className="w-full rounded-lg border border-[#1E2636] bg-[#0B0E14] px-2.5 py-1.5 text-xs font-mono-num text-slate-100 disabled:opacity-60 focus:border-sky-500 focus:outline-none"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-red-400 mb-1">Stop-Loss (₹)</label>
+              <input
+                type="number"
+                step="0.05"
+                value={stopLoss}
+                onChange={(e) => setStopLoss(e.target.value)}
+                className="w-full rounded-lg border border-[#1E2636] bg-[#0B0E14] px-2.5 py-1.5 text-xs font-mono-num text-red-300 focus:border-red-500 focus:outline-none"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-emerald-400 mb-1">Target (₹)</label>
+              <input
+                type="number"
+                step="0.05"
+                value={targetPrice}
+                onChange={(e) => setTargetPrice(e.target.value)}
+                className="w-full rounded-lg border border-[#1E2636] bg-[#0B0E14] px-2.5 py-1.5 text-xs font-mono-num text-emerald-300 focus:border-emerald-500 focus:outline-none"
+                required
+              />
+            </div>
+          </div>
+
+          {/* Lots / Qty Stepper */}
+          <div className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3 py-2">
+            <div>
+              <div className="text-xs font-medium text-slate-200">
+                {isOptions ? 'Number of Lots' : 'Share Quantity'}
+              </div>
+              <div className="text-[11px] font-mono-num text-slate-400">
+                {isOptions ? `Total Qty: ${qty} (${lotSize}/lot)` : `Total Qty: ${qty} shares`}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setLotsOrQty((v) => Math.max(1, Number(v) - 1))}
+                className="rounded-md border border-[#1E2636] bg-[#121722] p-1.5 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <input
+                type="number"
+                min="1"
+                value={lotsOrQty}
+                onChange={(e) => setLotsOrQty(Math.max(1, Number(e.target.value) || 1))}
+                className="w-16 rounded-md border border-[#1E2636] bg-[#121722] px-2 py-1 text-center text-xs font-mono-num text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setLotsOrQty((v) => Number(v) + 1)}
+                className="rounded-md border border-[#1E2636] bg-[#121722] p-1.5 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Live Cost / Risk Breakdown */}
+          <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3 space-y-1.5 text-xs font-mono-num">
+            <div className="flex justify-between">
+              <span className="text-slate-400">Capital Required:</span>
+              <span className={capExceeded ? 'text-red-400 font-semibold' : 'text-slate-100'}>
+                {formatINR(capitalReq)} (Avail {formatINR(availCap)})
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Est. Charges (at SL / TGT):</span>
+              <span className="text-slate-300">{formatINR(chgSL)} / {formatINR(chgTgt)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Expected Max Loss (Net):</span>
+              <span className="text-red-400 font-semibold">-{formatINR(expectedLossNet)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Expected Profit (Net):</span>
+              <span className="text-emerald-400 font-semibold">
+                +{formatINR(expectedProfitNet)} (1:{rr})
+              </span>
+            </div>
+            <div className="flex justify-between pt-1 border-t border-[#1E2636]">
+              <span className="text-slate-400">Projected Daily Risk:</span>
+              <span className={dailyExceeded ? 'text-red-400 font-semibold' : 'text-emerald-400'}>
+                {formatINR(dailyProjected)} / {formatINR(maxDaily)}
+              </span>
+            </div>
+          </div>
+
+          {marketClosedOrCutoff && (
+            <label className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-950/30 p-2.5 text-[11px] text-amber-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={forceAfterHours}
+                onChange={(e) => setForceAfterHours(e.target.checked)}
+                className="mt-0.5 accent-amber-400"
+              />
+              <span>
+                {status?.market?.reason || 'Market closed / past cutoff'} — enable <strong>Simulate After-Hours</strong> to place paper trade anyway.
+              </span>
+            </label>
+          )}
+
+          {(dailyExceeded || capExceeded) && (
+            <div className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-[11px] text-red-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+              <span>
+                {dailyExceeded
+                  ? 'Projected risk exceeds daily loss limit — reduce lots or tighten stop.'
+                  : 'Order value exceeds available capital.'}
+              </span>
+            </div>
+          )}
+
+          {error && (
+            <div className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200">
+              {error}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || riskPts <= 0}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 transition cursor-pointer"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {submitting ? 'Executing...' : 'Execute Paper Trade'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
