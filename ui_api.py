@@ -37,6 +37,7 @@ import nse_nifty_options as nno  # noqa: E402
 import nse_paper_trader as npt   # noqa: E402
 import nse_signal_filters as nsf # noqa: E402
 import nse_timemachine as ntm    # noqa: E402
+import nse_confluence as nc      # noqa: E402
 from angel_feed import get_angel_feed  # noqa: E402
 
 WATCHLIST_PATH = os.path.join(WORKSPACE, "trader", "watchlist.json")
@@ -765,6 +766,11 @@ def _make_option_idea(
     momentum: Optional[Dict[str, Any]] = None,
     settle_info: Optional[Dict[str, Any]] = None,
     spot_stop_info: Optional[Dict[str, Any]] = None,
+    raw_bars_5m: Optional[List[Dict[str, Any]]] = None,
+    session_date: Optional[str] = None,
+    futures_data: Optional[Dict[str, Any]] = None,
+    market_snapshot: Optional[Dict[str, Any]] = None,
+    now_dt: Optional[datetime.datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     strike = nno.select_strike(spot_ref, opt_type, mode=strike_mode)
     quote = _resolve_option_quote(spot_ref, strike, opt_type)
@@ -816,6 +822,22 @@ def _make_option_idea(
     mom = momentum or {"vol_confirmed": False, "vol_flag": "WAIT", "vol_label": "Awaiting Breakout"}
     stl = settle_info or {"settle_ok": True, "data_lag_note": None}
 
+    confluence = nc.evaluate_confluence(
+        symbol="^NSEI",
+        direction="BULLISH" if is_ce else "BEARISH",
+        spot_price=spot_ref,
+        spot_stop=spot_tm_stop,
+        bars_5m=raw_bars_5m or [],
+        session_date=session_date,
+        orb_status=status,
+        settle_ok=bool(stl.get("settle_ok", True)),
+        vol_confirmed=bool(mom.get("vol_confirmed", False)),
+        time_machine=tm,
+        futures_data=futures_data,
+        market_snapshot=market_snapshot,
+        now_dt=now_dt,
+    )
+
     return {
         "id": idea_id,
         "mode": "options",
@@ -842,6 +864,7 @@ def _make_option_idea(
         "vol_flag": mom.get("vol_flag", "WAIT"),
         "vol_label": mom.get("vol_label", "Momentum check"),
         "time_machine": tm,
+        "confluence": confluence,
         "setups": ["orb"],
         "lots": sized["lots"],
         "lot_size": sized["lot_size"],
@@ -871,12 +894,26 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
     orb = nno.analyze_nifty_orb(settled_nsei, st)
 
     feed = get_angel_feed()
+    fut_data: Dict[str, Any] = {"available": False}
+    mkt_snap: Dict[str, Any] = {"available": False, "quotes": {}}
     if feed.is_connected():
         aq = feed.get_spot_ltp("^NSEI")
         if aq and aq.get("ltp") and aq["ltp"] > 0:
             orb["spot"] = round(float(aq["ltp"]), 2)
+        fut_data = feed.get_nifty_futures_intraday(breakout_hhmm=orb.get("trigger_time"))
+        mkt_snap = feed.get_confluence_market_snapshot()
     vix = _get_cached_vix()
     lot_size = int(cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE)
+
+    confirm_note = str(orb.get("confirm_note") or "")
+    if fut_data.get("available") and fut_data.get("futures_vwap"):
+        fut_lbl = (
+            f"Fut VWAP ₹{fut_data['futures_vwap']:,.2f} "
+            f"(LTP ₹{fut_data['futures_ltp']:,.2f}"
+            + (f", Vol {fut_data['futures_vol_ratio']:.2f}x" if fut_data.get("futures_vol_ratio") else "")
+            + ")"
+        )
+        confirm_note = confirm_note.replace("VWAP N/A (index volume=0)", fut_lbl)
 
     sess_date = orb.get("session_date")
     sess_closed = [b for b in (closed_bars or raw_bars) if b["dt"].date().isoformat() == sess_date]
@@ -891,11 +928,22 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
         else:
             eval_bar = sess_closed[-1]
 
+    fut_vol_x = fut_data.get("futures_vol_ratio")
+    common_ctx = dict(
+        raw_bars_5m=raw_bars,
+        session_date=sess_date,
+        futures_data=fut_data,
+        market_snapshot=mkt_snap,
+        now_dt=st["now"],
+    )
+
     ideas: List[Dict[str, Any]] = []
     if orb["option_type"]:
         opt_type = orb["option_type"]
         side_str = "LONG" if opt_type == "CE" else "SHORT"
-        mom_primary = nsf.evaluate_index_momentum(eval_bar, orb["spot"], opt_type, ema20=orb.get("ema20"))
+        mom_primary = nsf.evaluate_index_momentum(
+            eval_bar, orb["spot"], opt_type, ema20=orb.get("ema20"), futures_vol_ratio=fut_vol_x
+        )
         spot_stops = nsf.compute_stop_alternatives(
             orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side=side_str
         )
@@ -912,10 +960,11 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             strike_mode,
             lot_size,
             cfg,
-            f"ORB {orb['status']} at {orb['trigger_time']} (Spot {orb['trigger_spot']:,.2f}). {orb['confirm_note']} | {mom_primary['vol_label']}.",
+            f"ORB {orb['status']} at {orb['trigger_time']} (Spot {orb['trigger_spot']:,.2f}). {confirm_note} | {mom_primary['vol_label']}.",
             momentum=mom_primary,
             settle_info=settle_info,
             spot_stop_info=spot_stops,
+            **common_ctx,
         )
         if primary:
             ideas.append(primary)
@@ -935,13 +984,16 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             momentum=mom_primary,
             settle_info=settle_info,
             spot_stop_info=spot_stops,
+            **common_ctx,
         )
         if alt:
             ideas.append(alt)
 
         counter = "PE" if opt_type == "CE" else "CE"
         counter_trig = orb["or_low"] if counter == "PE" else orb["or_high"]
-        mom_counter = nsf.evaluate_index_momentum(eval_bar, orb["spot"], counter, ema20=orb.get("ema20"))
+        mom_counter = nsf.evaluate_index_momentum(
+            eval_bar, orb["spot"], counter, ema20=orb.get("ema20"), futures_vol_ratio=fut_vol_x
+        )
         spot_stops_counter = nsf.compute_stop_alternatives(
             orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05,
             side="LONG" if counter == "CE" else "SHORT",
@@ -960,12 +1012,17 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             momentum=mom_counter,
             settle_info=settle_info,
             spot_stop_info=spot_stops_counter,
+            **common_ctx,
         )
         if c_idea:
             ideas.append(c_idea)
     else:
-        ce_mom = nsf.evaluate_index_momentum(eval_bar, orb["spot"], "CE", ema20=orb.get("ema20"))
-        pe_mom = nsf.evaluate_index_momentum(eval_bar, orb["spot"], "PE", ema20=orb.get("ema20"))
+        ce_mom = nsf.evaluate_index_momentum(
+            eval_bar, orb["spot"], "CE", ema20=orb.get("ema20"), futures_vol_ratio=fut_vol_x
+        )
+        pe_mom = nsf.evaluate_index_momentum(
+            eval_bar, orb["spot"], "PE", ema20=orb.get("ema20"), futures_vol_ratio=fut_vol_x
+        )
         ce_stops = nsf.compute_stop_alternatives(orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side="LONG")
         pe_stops = nsf.compute_stop_alternatives(orb["spot"], orb["or_high"], orb["or_low"], bars=sess_closed, tick=0.05, side="SHORT")
         ce_idea = _make_option_idea(
@@ -982,6 +1039,7 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             momentum=ce_mom,
             settle_info=settle_info,
             spot_stop_info=ce_stops,
+            **common_ctx,
         )
         pe_idea = _make_option_idea(
             "opt-watch-pe",
@@ -997,6 +1055,7 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             momentum=pe_mom,
             settle_info=settle_info,
             spot_stop_info=pe_stops,
+            **common_ctx,
         )
         for item in (ce_idea, pe_idea):
             if item:
@@ -1004,8 +1063,13 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
 
     bias = "BULLISH (CE)" if orb["option_type"] == "CE" else ("BEARISH (PE)" if orb["option_type"] == "PE" else "RANGE-BOUND")
     ema_note = f"Spot {orb['spot']:,.2f} vs EMA-20 {orb['ema20']:,.2f}" if orb.get("ema20") else f"Spot {orb['spot']:,.2f}"
+    fut_note = (
+        f" | Fut VWAP {fut_data['futures_vwap']:,.2f} ({'Above' if (fut_data.get('futures_ltp') or 0) >= fut_data['futures_vwap'] else 'Below'})"
+        if fut_data.get("available") and fut_data.get("futures_vwap")
+        else ""
+    )
     summary = (
-        f"Nifty 50 is {bias} | {ema_note} | OR 09:15–09:30: {orb['or_low']:,.2f}–{orb['or_high']:,.2f} "
+        f"Nifty 50 is {bias} | {ema_note}{fut_note} | OR 09:15–09:30: {orb['or_low']:,.2f}–{orb['or_high']:,.2f} "
         f"(Mid {orb['or_mid']:,.2f}) | India VIX: {vix:.2f}%"
     )
     return {
@@ -1020,6 +1084,10 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
             "or_mid": orb["or_mid"],
             "ema20": orb.get("ema20"),
             "vix": vix,
+            "futures_symbol": (fut_data.get("futures_contract") or {}).get("tradingsymbol"),
+            "futures_ltp": fut_data.get("futures_ltp"),
+            "futures_vwap": fut_data.get("futures_vwap"),
+            "futures_vol_x": fut_data.get("futures_vol_ratio"),
             "top_pick": ideas[0]["title"] if ideas else "No affordable setup",
         },
         "ideas": ideas,
@@ -1225,6 +1293,12 @@ def _evaluate_single_equity_idea(
         "source_detail": f"{price_detail} · {setup_badges_txt}",
         "is_estimated": False,
         "rationale": f"{trig_note} | OR ₹{or_low:,.2f}–₹{or_high:,.2f} | ATR14 ₹{stop_bundle.get('atr14') or 0:.2f}",
+        "_ctx": {
+            "bars_5m": bars,
+            "session_date": session_date.isoformat(),
+            "eq_vwap": nno.compute_vwap(use_bars),
+            "vol_ratio": vol_info.get("vol_ratio"),
+        },
     }
 
 
@@ -1287,7 +1361,11 @@ def _build_equity_ideas(cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
     ideas = raw_ideas[:8]
 
-    # Stage 3: Attach 60-Day Time Machine odds concurrently (5-min cached)
+    feed = get_angel_feed()
+    fut_data = feed.get_nifty_futures_intraday() if feed.is_connected() else {"available": False}
+    mkt_snap = feed.get_confluence_market_snapshot() if feed.is_connected() else {"available": False, "quotes": {}}
+
+    # Stage 3: Attach 60-Day Time Machine odds & Confluence Guardrail scores
     if ideas:
         with ThreadPoolExecutor(max_workers=4) as pool:
             tm_futs = {
@@ -1309,6 +1387,33 @@ def _build_equity_ideas(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     idea["time_machine"] = fut.result()
                 except Exception:
                     idea["time_machine"] = {"available": False, "verdict": "NEUTRAL", "verdict_label": "UNAVAILABLE"}
+
+        for idea in ideas:
+            ctx = idea.pop("_ctx", {}) or {}
+            idea["confluence"] = nc.evaluate_confluence(
+                symbol=idea["symbol"],
+                direction="BULLISH",
+                spot_price=idea["entry_price"],
+                spot_stop=idea["stop_loss"],
+                bars_5m=ctx.get("bars_5m") or [],
+                session_date=ctx.get("session_date"),
+                orb_status=idea["status"],
+                settle_ok=bool(idea.get("settle_ok", True)),
+                vol_confirmed=bool(idea.get("vol_confirmed", False)),
+                time_machine=idea.get("time_machine"),
+                futures_data=fut_data,
+                market_snapshot=mkt_snap,
+                equity_vwap=ctx.get("eq_vwap"),
+                equity_vol_ratio=ctx.get("vol_ratio"),
+                now_dt=st["now"],
+            )
+        ideas.sort(
+            key=lambda x: (
+                status_rank.get(x["status"], 4),
+                -(x.get("confluence") or {}).get("score", 0),
+                -(x.get("rupee_volume") or 0.0),
+            )
+        )
 
     trig_cnt = sum(1 for i in ideas if i["status"] == "TRIGGERED")
     setup_cnt = sum(1 for i in ideas if i["status"] == "SETUP")

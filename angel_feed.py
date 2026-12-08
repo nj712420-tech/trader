@@ -76,6 +76,14 @@ INDEX_ALIASES: Dict[str, str] = {
     "INDIAVIX": "^INDIAVIX",
 }
 
+HEAVYWEIGHT_SYMBOLS: Tuple[str, ...] = (
+    "HDFCBANK-EQ",
+    "RELIANCE-EQ",
+    "ICICIBANK-EQ",
+    "INFY-EQ",
+    "TCS-EQ",
+)
+
 
 def now_ist() -> datetime.datetime:
     return datetime.datetime.now(IST)
@@ -161,6 +169,7 @@ class AngelFeed:
         self._eq_by_symbol: Dict[str, Dict[str, Any]] = {}
         self._opt_by_key: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
         self._opt_expiries: List[str] = []
+        self._nifty_futures: List[Dict[str, Any]] = []
         self._idx_by_key: Dict[str, Dict[str, Any]] = dict(DEFAULT_INDEX_CONTRACTS)
 
         # Live LTP cache keyed by token
@@ -170,6 +179,10 @@ class AngelFeed:
         self._last_tick_ist: Optional[str] = None
         self._last_sync_fetch_ts: Dict[str, float] = {}
         self._last_rest_poll_error: Optional[str] = None
+
+        # Cached snapshots for confluence breadth & Futures VWAP/volume (non-blocking)
+        self._full_snapshot_cache: Dict[str, Any] = {"ts": 0.0, "data": {}}
+        self._fut_candles_cache: Dict[str, Any] = {"ts": 0.0, "token": None, "data": {}}
 
     # ------------------------------------------------------------------
     # Credential & Health Checks
@@ -206,6 +219,7 @@ class AngelFeed:
                 "scrip_contracts": {
                     "nse_eq": len(self._eq_by_symbol),
                     "nifty_opt": len(self._opt_by_key),
+                    "nifty_fut": len(self._nifty_futures),
                 },
                 "error": self._error,
             }
@@ -292,6 +306,7 @@ class AngelFeed:
         eq_by_sym: Dict[str, Dict[str, Any]] = {}
         opt_by_key: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
         expiries_set = set()
+        nifty_futs: List[Dict[str, Any]] = []
         idx_by_key: Dict[str, Dict[str, Any]] = dict(DEFAULT_INDEX_CONTRACTS)
 
         for row in rows:
@@ -331,6 +346,18 @@ class AngelFeed:
                     elif sym_upper in ("INDIA VIX", "INDIAVIX"):
                         idx_by_key["^INDIAVIX"] = meta
 
+            elif exch == "NFO" and inst == "FUTIDX" and name == "NIFTY":
+                exp_iso = normalize_expiry_iso(row.get("expiry"))
+                if not exp_iso:
+                    continue
+                fut_meta = {
+                    **meta,
+                    "expiry_iso": exp_iso,
+                    "expiry": str(row.get("expiry") or "").upper(),
+                }
+                nifty_futs.append(fut_meta)
+                token_meta[token] = fut_meta
+
             elif exch == "NFO" and inst == "OPTIDX" and name == "NIFTY":
                 exp_iso = normalize_expiry_iso(row.get("expiry"))
                 if not exp_iso:
@@ -355,13 +382,41 @@ class AngelFeed:
                 token_meta[token] = opt_meta
                 expiries_set.add(exp_iso)
 
+        nifty_futs.sort(key=lambda x: (x["expiry_iso"], x["tradingsymbol"]))
         with self._lock:
             self._token_meta = token_meta
             self._eq_by_symbol = eq_by_sym
             self._opt_by_key = opt_by_key
             self._opt_expiries = sorted(expiries_set)
+            self._nifty_futures = nifty_futs
             self._idx_by_key = idx_by_key
             self._scrip_loaded_date = loaded_date or now_ist().strftime("%Y%m%d")
+
+    def get_nifty_futures_contract(self, ref_date: Optional[datetime.date] = None) -> Optional[Dict[str, Any]]:
+        """Auto-resolve nearest active Nifty 50 monthly Futures contract from ScripMaster."""
+        self.ensure_scrip_master()
+        today_iso = (ref_date or now_ist().date()).isoformat()
+        with self._lock:
+            futs = list(self._nifty_futures)
+        if not futs:
+            return None
+        active = [f for f in futs if f["expiry_iso"] >= today_iso]
+        return dict(active[0] if active else futs[-1])
+
+    def get_heavyweight_tokens(self) -> Dict[str, Dict[str, Any]]:
+        """Resolve Nifty 50 heavyweight equity tokens + Bank Nifty index contract."""
+        self.ensure_scrip_master()
+        resolved: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            bn = self._idx_by_key.get("^NSEBANK")
+            if bn:
+                resolved["^NSEBANK"] = dict(bn)
+            for sym in HEAVYWEIGHT_SYMBOLS:
+                base = sym[:-3] if sym.endswith("-EQ") else sym
+                contract = self._eq_by_symbol.get(base)
+                if contract:
+                    resolved[sym] = dict(contract)
+        return resolved
 
     def lookup_spot_contract(self, symbol: str) -> Optional[Dict[str, Any]]:
         raw = str(symbol or "").strip().upper()
@@ -499,8 +554,12 @@ class AngelFeed:
                 return True
             self._stop_event.clear()
 
-        # Load scrip master in background if not yet cached today, or synchronously if fast local cache exists
-        threading.Thread(target=self.ensure_scrip_master, name="angel-scrip-loader", daemon=True).start()
+        # Load scrip master and subscribe Futures + heavyweights in background
+        def _bootstrap_scrip_and_subs() -> None:
+            if self.ensure_scrip_master():
+                self._subscribe_confluence_contracts()
+
+        threading.Thread(target=_bootstrap_scrip_and_subs, name="angel-scrip-loader", daemon=True).start()
 
         if not self.is_configured():
             with self._lock:
@@ -814,6 +873,242 @@ class AngelFeed:
             return None
         contract = self.lookup_option_contract(expiry, strike, option_type)
         return self.get_ltp_for_contract(contract)
+
+    # ------------------------------------------------------------------
+    # Confluence Helpers: Futures VWAP/Volume & Heavyweight Breadth
+    # ------------------------------------------------------------------
+
+    def _subscribe_confluence_contracts(self) -> None:
+        fut = self.get_nifty_futures_contract()
+        if fut:
+            self.subscribe_contract(fut)
+        for c in self.get_heavyweight_tokens().values():
+            self.subscribe_contract(c)
+
+    def get_confluence_market_snapshot(self, force: bool = False) -> Dict[str, Any]:
+        """
+        Fetch cached FULL quotes (ltp, prev close, % change, exchange avgPrice, tradeVolume)
+        for active Nifty Futures, Bank Nifty, and the 5 Nifty heavyweights.
+        Overlays real-time WebSocket tick LTPs in O(1) without slowing the 2s loop.
+        """
+        if not self.is_connected():
+            return {"available": False, "futures": None, "quotes": {}}
+
+        now_ts = time.time()
+        with self._lock:
+            cached = self._full_snapshot_cache
+            if not force and cached["data"] and (now_ts - cached["ts"]) < 15.0:
+                snap = {k: dict(v) for k, v in cached["data"].get("quotes", {}).items()}
+                fut_meta = cached["data"].get("futures")
+                return self._overlay_ws_ticks_on_snapshot(fut_meta, snap)
+
+        fut = self.get_nifty_futures_contract()
+        hw = self.get_heavyweight_tokens()
+        self._subscribe_confluence_contracts()
+
+        exch_tokens: Dict[str, List[str]] = {"NSE": [], "NFO": []}
+        key_by_token: Dict[str, str] = {}
+        if fut:
+            exch_tokens["NFO"].append(fut["token"])
+            key_by_token[fut["token"]] = "NIFTY_FUT"
+        for k, contract in hw.items():
+            tok = str(contract["token"])
+            exch_tokens["NSE"].append(tok)
+            key_by_token[tok] = k
+        if not exch_tokens["NFO"]:
+            exch_tokens.pop("NFO", None)
+        if not exch_tokens["NSE"]:
+            exch_tokens.pop("NSE", None)
+
+        if not exch_tokens or not self._refresh_session_if_needed():
+            return {"available": False, "futures": fut, "quotes": {}}
+
+        quotes: Dict[str, Dict[str, Any]] = {}
+        try:
+            with self._lock:
+                smart = self._smart
+            res = smart.getMarketData("FULL", exch_tokens) if smart else None
+            if isinstance(res, dict) and res.get("status"):
+                for item in ((res.get("data") or {}).get("fetched") or []):
+                    tok = str(item.get("symbolToken") or "").strip()
+                    key = key_by_token.get(tok)
+                    if not key:
+                        continue
+                    ltp = float(item.get("ltp") or 0.0)
+                    prev_close = float(item.get("close") or 0.0)
+                    avg_px = float(item.get("avgPrice") or 0.0)
+                    pct = item.get("percentChange")
+                    if pct is None and prev_close > 0 and ltp > 0:
+                        pct = round((ltp / prev_close - 1.0) * 100.0, 2)
+                    quotes[key] = {
+                        "key": key,
+                        "token": tok,
+                        "tradingsymbol": item.get("tradingSymbol") or key,
+                        "ltp": round(ltp, 2),
+                        "prev_close": round(prev_close, 2) if prev_close > 0 else None,
+                        "avg_price": round(avg_px, 2) if avg_px > 0 else None,
+                        "pct_change": float(pct) if pct is not None else 0.0,
+                        "volume": int(item.get("tradeVolume") or 0),
+                    }
+                    if ltp > 0:
+                        self._record_tick(tok, ltp, source="ANGEL_FULL")
+            if quotes:
+                with self._lock:
+                    self._full_snapshot_cache = {"ts": now_ts, "data": {"futures": fut, "quotes": quotes}}
+                return self._overlay_ws_ticks_on_snapshot(fut, {k: dict(v) for k, v in quotes.items()})
+        except Exception as exc:
+            with self._lock:
+                self._last_rest_poll_error = str(exc)
+
+        return {"available": False, "futures": fut, "quotes": quotes}
+
+    def _overlay_ws_ticks_on_snapshot(
+        self, fut_meta: Optional[Dict[str, Any]], quotes: Dict[str, Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        with self._lock:
+            for key, q in quotes.items():
+                tok = str(q.get("token") or "")
+                t = self._ticks.get(tok)
+                if t and t.get("ltp") and t["ltp"] > 0:
+                    live_ltp = round(float(t["ltp"]), 2)
+                    q["ltp"] = live_ltp
+                    pc = q.get("prev_close")
+                    if pc and pc > 0:
+                        q["pct_change"] = round((live_ltp / pc - 1.0) * 100.0, 2)
+        return {"available": bool(quotes), "futures": fut_meta, "quotes": quotes}
+
+    def get_nifty_futures_intraday(
+        self,
+        breakout_hhmm: Optional[str] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Compute live Nifty Futures VWAP & Volume Ratio from Angel One 5-minute
+        NFO Futures candles (`getCandleData`), cached 30s to keep endpoints fast.
+        """
+        fut = self.get_nifty_futures_contract()
+        if not fut or not self.is_connected():
+            return {"available": False, "futures_contract": fut}
+
+        now_ts = time.time()
+        with self._lock:
+            cached = self._fut_candles_cache
+            use_cached = (
+                not force
+                and cached["token"] == fut["token"]
+                and cached["data"]
+                and (now_ts - cached["ts"]) < 30.0
+            )
+            bundle = dict(cached["data"]) if use_cached else None
+
+        if bundle is None:
+            bundle = self._fetch_futures_candles_bundle(fut)
+            if bundle.get("bars"):
+                with self._lock:
+                    self._fut_candles_cache = {"ts": now_ts, "token": fut["token"], "data": bundle}
+
+        bars = bundle.get("bars") or []
+        snap = self.get_confluence_market_snapshot()
+        fut_q = (snap.get("quotes") or {}).get("NIFTY_FUT") or {}
+        fut_ltp = fut_q.get("ltp")
+        if fut_ltp is None and bars:
+            fut_ltp = round(float(bars[-1]["c"]), 2)
+
+        vwap = bundle.get("vwap")
+        if (vwap is None or vwap <= 0) and fut_q.get("avg_price"):
+            vwap = fut_q["avg_price"]
+
+        or_bars = [b for b in bars if b["time_ist"] < "09:30"]
+        or_vols = [b["v"] for b in or_bars if b["v"] > 0]
+        if or_vols:
+            avg_or_vol = sum(or_vols) / float(len(or_vols))
+        else:
+            all_vols = [b["v"] for b in bars if b["v"] > 0]
+            avg_or_vol = (sum(all_vols) / float(len(all_vols))) if all_vols else None
+
+        target_bar = None
+        if breakout_hhmm and bars:
+            target_bar = next((b for b in bars if b["end_hhmm"] == breakout_hhmm), None)
+        if target_bar is None and bars:
+            target_bar = bars[-1]
+
+        vol_ratio: Optional[float] = None
+        if target_bar and avg_or_vol and avg_or_vol > 0 and target_bar["v"] > 0:
+            vol_ratio = round(target_bar["v"] / avg_or_vol, 2)
+
+        return {
+            "available": bool(fut_ltp and vwap),
+            "futures_contract": fut,
+            "session_date": bundle.get("session_date"),
+            "futures_ltp": round(float(fut_ltp), 2) if fut_ltp else None,
+            "futures_vwap": round(float(vwap), 2) if vwap else None,
+            "futures_avg_or_vol": int(round(avg_or_vol)) if avg_or_vol else None,
+            "futures_bar_vol": int(target_bar["v"]) if target_bar else None,
+            "futures_vol_ratio": vol_ratio,
+        }
+
+    def _fetch_futures_candles_bundle(self, fut: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._refresh_session_if_needed():
+            return {"bars": [], "vwap": None, "session_date": None}
+
+        now = now_ist()
+        from_dt = (now - datetime.timedelta(days=5)).strftime("%Y-%m-%d 09:15")
+        to_dt = now.strftime("%Y-%m-%d 15:30")
+        try:
+            with self._lock:
+                smart = self._smart
+            res = smart.getCandleData({
+                "exchange": "NFO",
+                "symboltoken": str(fut["token"]),
+                "interval": "FIVE_MINUTE",
+                "fromdate": from_dt,
+                "todate": to_dt,
+            }) if smart else None
+        except Exception as exc:
+            with self._lock:
+                self._last_rest_poll_error = str(exc)
+            return {"bars": [], "vwap": None, "session_date": None}
+
+        rows = (res or {}).get("data") if isinstance(res, dict) and res.get("status") else None
+        if not rows:
+            return {"bars": [], "vwap": None, "session_date": None}
+
+        parsed: List[Dict[str, Any]] = []
+        for r in rows:
+            if not isinstance(r, (list, tuple)) or len(r) < 6:
+                continue
+            try:
+                dt = datetime.datetime.fromisoformat(str(r[0])).astimezone(IST)
+                if not (datetime.time(9, 15) <= dt.time() < datetime.time(15, 30)):
+                    continue
+                parsed.append({
+                    "dt": dt,
+                    "date": dt.date().isoformat(),
+                    "time_ist": dt.strftime("%H:%M"),
+                    "end_hhmm": (dt + datetime.timedelta(minutes=5)).strftime("%H:%M IST"),
+                    "o": float(r[1]),
+                    "h": float(r[2]),
+                    "l": float(r[3]),
+                    "c": float(r[4]),
+                    "v": int(r[5] or 0),
+                })
+            except (TypeError, ValueError):
+                continue
+
+        if not parsed:
+            return {"bars": [], "vwap": None, "session_date": None}
+
+        latest_date = parsed[-1]["date"]
+        sess_bars = [b for b in parsed if b["date"] == latest_date]
+        cum_pv = 0.0
+        cum_v = 0
+        for b in sess_bars:
+            if b["v"] > 0:
+                typ = (b["h"] + b["l"] + b["c"]) / 3.0
+                cum_pv += typ * b["v"]
+                cum_v += b["v"]
+        vwap = round(cum_pv / cum_v, 2) if cum_v > 0 else None
+        return {"bars": sess_bars, "vwap": vwap, "session_date": latest_date}
 
 
 # Singleton instance used by FastAPI ui_api.py

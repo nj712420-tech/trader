@@ -101,6 +101,18 @@ export default function TradeIdeasPanel({
               : tm?.verdict === 'LOW_ODDS'
               ? 'border-red-500/35 bg-red-500/10 text-red-300'
               : 'border-[#1E2636] bg-[#121722] text-slate-300'
+          const conf = idea.confluence
+          const confBadgeClass = !conf
+            ? ''
+            : conf.rating_short === 'A+'
+            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+            : conf.rating_short === 'B'
+            ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-300'
+            : 'border-red-500/40 bg-red-500/15 text-red-300'
+          const roomWarn =
+            conf && !conf.room_to_run_ok && conf.nearest_level
+              ? `NEAR ${conf.nearest_level}`
+              : null
           const draft = ltpDrafts[idea.id] ?? ''
 
           return (
@@ -115,6 +127,14 @@ export default function TradeIdeasPanel({
                     <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${badgeClass}`}>
                       {idea.status}
                     </span>
+                    {conf && (
+                      <span
+                        title={`Confluence: ${conf.rating} (${conf.score}/100) • ORB ${conf.breakdown?.orb_settle ?? 0}/20 + FutVWAP ${conf.breakdown?.futures_vwap_vol ?? 0}/25 + Breadth ${conf.breakdown?.breadth_sync ?? 0}/20 + TM ${conf.breakdown?.time_machine ?? 0}/20 + 15m/Room ${conf.breakdown?.mtf_room ?? 0}/15`}
+                        className={`px-1.5 py-0.5 text-[10px] font-bold font-mono-num rounded border ${confBadgeClass}`}
+                      >
+                        {conf.rating_short} ({conf.score}/100)
+                      </span>
+                    )}
                     {idea.option_type && (
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold rounded ${
@@ -248,6 +268,68 @@ export default function TradeIdeasPanel({
                     <strong>{tm.avg_R >= 0 ? '+' : ''}{tm.avg_R}</strong>
                   </span>
                   <span className="font-sans font-bold tracking-wide text-[9px]">{tm.verdict_label}</span>
+                </div>
+              )}
+
+              {/* Confluence Guardrail Pills */}
+              {conf && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[9px] font-semibold">
+                  {(idea.mode === 'options' ? conf.futures_vwap != null : (conf.vwap_ok || conf.vwap_veto)) && (
+                    <span
+                      title={
+                        idea.mode === 'options'
+                          ? `Futures LTP ${conf.futures_ltp ?? '-'} vs VWAP ${conf.futures_vwap}${conf.futures_vol_x != null ? ` (${conf.futures_vol_x}x vol)` : ''}`
+                          : `Stock vs Intraday VWAP`
+                      }
+                      className={`px-1.5 py-0.5 rounded border ${
+                        conf.vwap_veto
+                          ? 'border-red-500/45 bg-red-500/15 text-red-300'
+                          : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      }`}
+                    >
+                      {conf.vwap_veto ? 'VWAP VETO' : idea.mode === 'options' ? 'FUT VWAP OK' : 'VWAP OK'}
+                    </span>
+                  )}
+                  {conf.breadth_aligned && conf.breadth_aligned !== 'N/A' && (
+                    <span
+                      title={`Heavyweights & Bank Nifty sync: ${conf.breadth_aligned}`}
+                      className={`px-1.5 py-0.5 rounded border ${
+                        conf.breadth_ok
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                          : 'border-slate-600 bg-[#121722] text-slate-300'
+                      }`}
+                    >
+                      BREADTH {conf.breadth_aligned}
+                    </span>
+                  )}
+                  {conf.ema20_15m != null && (
+                    <span
+                      title={`15m EMA-20: ${conf.ema20_15m}`}
+                      className={`px-1.5 py-0.5 rounded border ${
+                        conf.mtf_15m_ok
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      }`}
+                    >
+                      {conf.mtf_15m_ok ? '15M EMA OK' : 'VS 15M EMA'}
+                    </span>
+                  )}
+                  {conf.midday_chop && (
+                    <span
+                      title="Midday chop window (11:30–13:15 IST): min vol raised to 1.8x"
+                      className="px-1.5 py-0.5 rounded border border-amber-500/45 bg-amber-500/15 text-amber-300"
+                    >
+                      MIDDAY CHOP
+                    </span>
+                  )}
+                  {roomWarn && (
+                    <span
+                      title={`Room to ${conf.nearest_level} (${conf.nearest_level_price}) is ${conf.room_r}R (< 1R)`}
+                      className="px-1.5 py-0.5 rounded border border-red-500/45 bg-red-500/15 text-red-300"
+                    >
+                      {roomWarn}
+                    </span>
+                  )}
                 </div>
               )}
 
