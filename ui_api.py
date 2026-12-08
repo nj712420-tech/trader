@@ -111,6 +111,19 @@ class ExecuteTradeRequest(BaseModel):
     target_price: float
     lots_or_qty: int = 1
     lot_size: Optional[int] = None
+    auto_size: bool = True                     # Recalculate lots/qty & 1:2 RR target at live fill price
+    recalc_target: bool = True                 # Adjust 1:2 RR target cleanly when MARKET fill shifts
+    stop_mode: Optional[str] = "or_mid"
+    # Original Idea Snapshot fields stored at execution time for Detail Comparison Modal
+    idea_entry_low: Optional[float] = None
+    idea_entry_high: Optional[float] = None
+    idea_entry_mid: Optional[float] = None
+    idea_stop_price: Optional[float] = None
+    idea_target_price: Optional[float] = None
+    idea_qty: Optional[int] = None
+    idea_expected_profit: Optional[float] = None
+    idea_expected_loss: Optional[float] = None
+    idea_source: Optional[str] = None
     notes: Optional[str] = ""
     force: bool = False
 
@@ -233,6 +246,7 @@ def _resolve_option_quote(
     expiry_override: Optional[str] = None,
     iv_hint: Optional[float] = None,
     force_nse: bool = False,
+    force_fresh: bool = False,
 ) -> Dict[str, Any]:
     """
     Resolve option LTP in priority order:
@@ -255,7 +269,7 @@ def _resolve_option_quote(
     # 1. Angel One SmartAPI Live LTP
     feed = get_angel_feed()
     if feed.is_connected():
-        aq = feed.get_option_ltp(int(strike), opt_type, expiry=exp_date)
+        aq = feed.get_option_ltp(int(strike), opt_type, expiry=exp_date, max_age_sec=0.0 if force_fresh else 3.0)
         if aq and aq.get("ltp") and aq["ltp"] > 0:
             _, delta = nno.black_scholes_price_delta(spot, strike, t_years, nno.RISK_FREE_RATE, vix / 100.0, opt_type)
             return {
@@ -548,14 +562,14 @@ def _get_yahoo_base_quote(sym: str, iv: str) -> Dict[str, Any]:
     return entry
 
 
-def _fetch_fast_tick_quote(symbol: str, interval: str = "5m") -> Dict[str, Any]:
-    """2s fast tick resolver: prefers Angel One live tick + cached candle bucket, else Yahoo chart."""
+def _fetch_fast_tick_quote(symbol: str, interval: str = "5m", force_fresh: bool = False) -> Dict[str, Any]:
+    """Fast tick resolver: prefers Angel One live tick + cached candle bucket, else Yahoo chart."""
     sym = _normalize_chart_symbol(symbol)
     iv = interval if interval in {"1m", "5m", "15m"} else "5m"
     feed = get_angel_feed()
 
     if feed.is_connected():
-        aq = feed.get_spot_ltp(sym)
+        aq = feed.get_spot_ltp(sym, max_age_sec=0.0 if force_fresh else 3.0)
         if aq and aq.get("ltp") and aq["ltp"] > 0:
             live_px = round(float(aq["ltp"]), 2)
             base_candle = None
@@ -838,6 +852,15 @@ def _make_option_idea(
         now_dt=now_dt,
     )
 
+    # Compute realistic expected entry band (for Idea Cards + Ticket comparison)
+    delta_abs = max(0.3, min(0.8, abs(float(quote["delta"] or 0.5))))
+    raw_band = (0.25 * float(spot_atr14) * delta_abs) if spot_atr14 else (sized["entry"] * 0.025)
+    min_band = max(1.0, sized["entry"] * 0.02)
+    max_band = max(2.5, sized["entry"] * 0.045)
+    band = max(min_band, min(max_band, raw_band))
+    entry_range_low = max(0.05, nno.round_option_tick(sized["entry"] - band, "down"))
+    entry_range_high = nno.round_option_tick(sized["entry"] + band, "up")
+
     return {
         "id": idea_id,
         "mode": "options",
@@ -853,6 +876,8 @@ def _make_option_idea(
         "spot_sl": round(spot_sl, 2),
         "spot_atr14": spot_atr14,
         "entry_price": sized["entry"],
+        "entry_range_low": entry_range_low,
+        "entry_range_high": entry_range_high,
         "stop_loss": sized["stop"],
         "target_price": sized["target"],
         "stop_mode": "or_mid",
@@ -1255,6 +1280,13 @@ def _evaluate_single_equity_idea(
     else:
         trig_note = f"Last ₹{last_px:,.2f}; awaiting closed 5m > OR High ₹{or_high:,.2f}"
 
+    eq_tick = npt.nse_tick(sized["entry"])
+    eq_atr = stop_bundle.get("atr14")
+    eq_raw_band = (0.20 * float(eq_atr)) if eq_atr else (sized["entry"] * 0.002)
+    eq_band = max(eq_tick * 2.0, min(max(eq_tick * 4.0, sized["entry"] * 0.005), eq_raw_band))
+    eq_range_low = max(eq_tick, npt.round_to_tick(sized["entry"] - eq_band, "down"))
+    eq_range_high = npt.round_to_tick(sized["entry"] + eq_band, "up")
+
     return {
         "id": f"eq-{sym}",
         "mode": "equity",
@@ -1269,6 +1301,8 @@ def _evaluate_single_equity_idea(
         "spot_sl": chosen_stop,
         "spot_atr14": stop_bundle.get("atr14"),
         "entry_price": sized["entry"],
+        "entry_range_low": eq_range_low,
+        "entry_range_high": eq_range_high,
         "stop_loss": sized["stop"],
         "target_price": sized["target"],
         "stop_mode": stop_mode,
@@ -1515,44 +1549,148 @@ def _build_pnl_payload(cfg: Dict[str, Any], st: Dict[str, Any], spot_hint: Optio
 
     for r in opt_rows:
         contract = f"NIFTY {r['expiry']} {r['strike']} {r['option_type']}"
+        rd = dict(r)
+        qty = int(rd["qty"])
+        entry_p = float(rd["entry_price"])
+        stop_p = float(rd["stop_price"])
+        tgt_p = float(rd["target_price"])
+
+        chg_tgt = nno.calculate_fno_round_trip_charges(entry_p, tgt_p, qty)["total"]
+        chg_sl = nno.calculate_fno_round_trip_charges(entry_p, stop_p, qty)["total"]
+        actual_exp_profit = round((tgt_p - entry_p) * qty - chg_tgt, 2)
+        actual_exp_loss = round((entry_p - stop_p) * qty + chg_sl, 2)
+
+        idea_mid = rd.get("idea_entry_mid")
+        slip_per_u = rd.get("slippage_inr")
+        if slip_per_u is None and idea_mid is not None:
+            slip_per_u = round(entry_p - float(idea_mid), 2)
+        slip_total = round(float(slip_per_u) * qty, 2) if slip_per_u is not None else None
+
+        common_meta = {
+            "symbol": "^NSEI",
+            "contract": contract,
+            "strike": rd["strike"],
+            "option_type": rd["option_type"],
+            "expiry": rd["expiry"],
+            "lots": rd["lots"],
+            "qty": qty,
+            "entry_price": entry_p,
+            "stop_loss": stop_p,
+            "target_price": tgt_p,
+            "capital_deployed": round(entry_p * qty, 2),
+            "buy_charges": float(rd.get("buy_charges") or 0.0),
+            "sell_charges": float(rd.get("sell_charges") or 0.0),
+            "actual_expected_profit": actual_exp_profit,
+            "actual_expected_loss": actual_exp_loss,
+            "fill_source": rd.get("fill_source") or rd.get("premium_source"),
+            "stop_mode": rd.get("stop_mode") or "or_mid",
+            "spot_at_entry": rd.get("spot_at_entry"),
+            "spot_trigger": rd.get("spot_trigger"),
+            "spot_sl": rd.get("spot_sl"),
+            "idea_entry_low": rd.get("idea_entry_low"),
+            "idea_entry_high": rd.get("idea_entry_high"),
+            "idea_entry_mid": idea_mid,
+            "idea_stop_price": rd.get("idea_stop_price"),
+            "idea_target_price": rd.get("idea_target_price"),
+            "idea_qty": rd.get("idea_qty"),
+            "idea_expected_profit": rd.get("idea_expected_profit"),
+            "idea_expected_loss": rd.get("idea_expected_loss"),
+            "idea_source": rd.get("idea_source"),
+            "slippage_per_unit": slip_per_u,
+            "slippage_total_inr": slip_total,
+            "opened_at": rd["opened_at"],
+            "notes": rd.get("notes"),
+        }
+
         if r["status"] == "OPEN":
             live_px, src, src_detail, is_est = (None, "Unavailable", "", True)
-            unrl_gross, unrl_net = (0.0, 0.0)
+            unrl_gross, unrl_net, chg_live = (0.0, 0.0, 0.0)
             if spot is not None:
                 q = _resolve_option_quote(spot, int(r["strike"]), r["option_type"], expiry_override=r["expiry"], iv_hint=r["iv_est"])
                 live_px = q["ltp"]
                 src = q["source"]
                 src_detail = q["source_detail"]
                 is_est = q["is_estimated"]
-                qty = int(r["qty"])
-                unrl_gross = round((live_px - float(r["entry_price"])) * qty, 2)
-                chg = nno.calculate_fno_round_trip_charges(float(r["entry_price"]), live_px, qty)["total"]
-                unrl_net = round(unrl_gross - chg, 2)
+                unrl_gross = round((live_px - entry_p) * qty, 2)
+                chg_live = nno.calculate_fno_round_trip_charges(entry_p, live_px, qty)["total"]
+                unrl_net = round(unrl_gross - chg_live, 2)
             open_trades.append({
-                "id": r["id"], "mode": "options", "symbol": "^NSEI", "contract": contract,
-                "strike": r["strike"], "option_type": r["option_type"], "expiry": r["expiry"],
-                "lots": r["lots"], "qty": r["qty"],
-                "entry_price": r["entry_price"], "stop_loss": r["stop_price"], "target_price": r["target_price"],
+                "id": r["id"], "mode": "options",
+                **common_meta,
                 "live_price": live_px, "price_source": src, "price_source_detail": src_detail, "is_estimated": is_est,
-                "spot_at_entry": r["spot_at_entry"], "spot_live": spot, "spot_sl": r["spot_sl"],
+                "spot_live": spot,
                 "unrealized_gross_pnl": unrl_gross, "unrealized_net_pnl": unrl_net,
-                "risk_inr": r["risk_inr"], "opened_at": r["opened_at"], "notes": r["notes"],
+                "live_est_charges": chg_live,
+                "risk_inr": r["risk_inr"],
             })
         else:
             closed_trades.append({
-                "id": r["id"], "mode": "options", "symbol": "^NSEI", "contract": contract,
-                "lots": r["lots"], "qty": r["qty"],
-                "entry_price": r["entry_price"], "exit_price": r["exit_price"],
+                "id": r["id"], "mode": "options",
+                **common_meta,
+                "exit_price": r["exit_price"],
                 "exit_reason": r["exit_reason"], "total_charges": r["total_charges"],
                 "gross_pnl": r["gross_pnl"], "net_pnl": r["net_pnl"],
-                "opened_at": r["opened_at"], "closed_at": r["closed_at"],
+                "closed_at": r["closed_at"],
             })
 
     for r in eq_rows:
         sym = str(r["symbol"]).upper()
+        rd = dict(r)
+        qty = int(rd["qty"])
+        entry_p = float(rd["entry_price"])
+        stop_p = float(rd["stop_price"])
+        tgt_p = float(rd["target_price"])
+
+        chg_tgt = npt.calculate_round_trip_charges(entry_p, tgt_p, qty, cfg)["total"]
+        chg_sl = npt.calculate_round_trip_charges(entry_p, stop_p, qty, cfg)["total"]
+        actual_exp_profit = round((tgt_p - entry_p) * qty - chg_tgt, 2)
+        actual_exp_loss = round((entry_p - stop_p) * qty + chg_sl, 2)
+
+        idea_mid = rd.get("idea_entry_mid")
+        slip_per_u = rd.get("slippage_inr")
+        if slip_per_u is None and idea_mid is not None:
+            slip_per_u = round(entry_p - float(idea_mid), 2)
+        slip_total = round(float(slip_per_u) * qty, 2) if slip_per_u is not None else None
+
+        eq_meta = {
+            "symbol": sym,
+            "contract": sym,
+            "strike": None,
+            "option_type": None,
+            "expiry": None,
+            "lots": qty,
+            "qty": qty,
+            "entry_price": entry_p,
+            "stop_loss": stop_p,
+            "target_price": tgt_p,
+            "capital_deployed": round(entry_p * qty, 2),
+            "buy_charges": float(rd.get("buy_charges") or 0.0),
+            "sell_charges": float(rd.get("sell_charges") or 0.0),
+            "actual_expected_profit": actual_exp_profit,
+            "actual_expected_loss": actual_exp_loss,
+            "fill_source": rd.get("fill_source") or "Live Fill",
+            "stop_mode": rd.get("stop_mode") or "or_mid",
+            "spot_at_entry": entry_p,
+            "spot_trigger": rd.get("idea_target_price"),
+            "spot_sl": stop_p,
+            "idea_entry_low": rd.get("idea_entry_low"),
+            "idea_entry_high": rd.get("idea_entry_high"),
+            "idea_entry_mid": idea_mid,
+            "idea_stop_price": rd.get("idea_stop_price"),
+            "idea_target_price": rd.get("idea_target_price"),
+            "idea_qty": rd.get("idea_qty"),
+            "idea_expected_profit": rd.get("idea_expected_profit"),
+            "idea_expected_loss": rd.get("idea_expected_loss"),
+            "idea_source": rd.get("idea_source"),
+            "slippage_per_unit": slip_per_u,
+            "slippage_total_inr": slip_total,
+            "opened_at": rd["opened_at"],
+            "notes": rd.get("notes"),
+        }
+
         if r["status"] == "OPEN":
             live_px, src, src_detail, is_est = (None, "Unavailable", "", False)
-            unrl_gross, unrl_net = (0.0, 0.0)
+            unrl_gross, unrl_net, chg_live = (0.0, 0.0, 0.0)
             try:
                 if symbol_quote_hint and symbol_quote_hint[0] == sym:
                     live_px = symbol_quote_hint[1]
@@ -1564,30 +1702,28 @@ def _build_pnl_payload(cfg: Dict[str, Any], st: Dict[str, Any], spot_hint: Optio
                     src = q_eq.get("price_source") or "Yahoo Live"
                     src_detail = "Angel SmartAPI" if src == "ANGEL_LIVE" else "Yahoo chart quote"
                 if live_px is not None:
-                    qty = int(r["qty"])
-                    unrl_gross = round((live_px - float(r["entry_price"])) * qty, 2)
-                    chg = npt.calculate_round_trip_charges(float(r["entry_price"]), live_px, qty, cfg)["total"]
-                    unrl_net = round(unrl_gross - chg, 2)
+                    unrl_gross = round((live_px - entry_p) * qty, 2)
+                    chg_live = npt.calculate_round_trip_charges(entry_p, live_px, qty, cfg)["total"]
+                    unrl_net = round(unrl_gross - chg_live, 2)
             except Exception:
                 pass
             open_trades.append({
-                "id": r["id"], "mode": "equity", "symbol": sym, "contract": sym,
-                "strike": None, "option_type": None, "expiry": None,
-                "lots": r["qty"], "qty": r["qty"],
-                "entry_price": r["entry_price"], "stop_loss": r["stop_price"], "target_price": r["target_price"],
+                "id": r["id"], "mode": "equity",
+                **eq_meta,
                 "live_price": live_px, "price_source": src, "price_source_detail": src_detail, "is_estimated": is_est,
-                "spot_at_entry": r["entry_price"], "spot_live": live_px, "spot_sl": r["stop_price"],
+                "spot_live": live_px,
                 "unrealized_gross_pnl": unrl_gross, "unrealized_net_pnl": unrl_net,
-                "risk_inr": r["risk_inr"], "opened_at": r["opened_at"], "notes": r["notes"],
+                "live_est_charges": chg_live,
+                "risk_inr": r["risk_inr"],
             })
         else:
             closed_trades.append({
-                "id": r["id"], "mode": "equity", "symbol": sym, "contract": sym,
-                "lots": r["qty"], "qty": r["qty"],
-                "entry_price": r["entry_price"], "exit_price": r["exit_price"],
+                "id": r["id"], "mode": "equity",
+                **eq_meta,
+                "exit_price": r["exit_price"],
                 "exit_reason": r["exit_reason"], "total_charges": r["total_charges"],
                 "gross_pnl": r["gross_pnl"], "net_pnl": r["net_pnl"],
-                "opened_at": r["opened_at"], "closed_at": r["closed_at"],
+                "closed_at": r["closed_at"],
             })
 
     real_gross = round(sum(float(t["gross_pnl"] or 0.0) for t in closed_trades), 2)
@@ -1824,6 +1960,53 @@ def api_ltp_sync(req: OptionLtpRequest):
     return api_set_option_ltp(req)
 
 
+@app.get("/api/live-quote")
+def api_live_quote(
+    mode: str = Query("options"),
+    symbol: str = Query("^NSEI"),
+    strike: Optional[int] = Query(None),
+    option_type: Optional[str] = Query(None),
+    expiry: Optional[str] = Query(None),
+    fresh: int = Query(1),
+):
+    """Fresh millisecond quote endpoint for the live Order Ticket preview."""
+    try:
+        m = mode.lower().strip()
+        is_fresh = bool(fresh)
+        if m == "options":
+            if not strike or not option_type:
+                raise HTTPException(status_code=400, detail="Options quote requires strike and option_type")
+            spot_q = _fetch_fast_tick_quote("^NSEI", "5m", force_fresh=is_fresh)
+            quote = _resolve_option_quote(spot_q["price"], strike, option_type, expiry_override=expiry, force_fresh=is_fresh)
+            return {
+                "mode": "options",
+                "price": quote["ltp"],
+                "source": quote["source"],
+                "source_detail": quote["source_detail"],
+                "is_estimated": quote["is_estimated"],
+                "spot_price": spot_q["price"],
+                "delta": quote["delta"],
+                "updated_at_ist": nno.now_ist().strftime("%H:%M:%S IST"),
+                "updated_epoch_ms": int(time.time() * 1000),
+            }
+        sym = npt.normalize_symbol(symbol)
+        tick = _fetch_fast_tick_quote(sym, "5m", force_fresh=is_fresh)
+        return {
+            "mode": "equity",
+            "symbol": sym,
+            "price": tick["price"],
+            "source": tick.get("price_source") or "Yahoo Live",
+            "source_detail": tick.get("tick_updated_ist") or "Live feed",
+            "is_estimated": False,
+            "updated_at_ist": nno.now_ist().strftime("%H:%M:%S IST"),
+            "updated_epoch_ms": int(time.time() * 1000),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.get("/api/chart")
 def api_chart(
     symbol: str = Query("^NSEI"),
@@ -1905,23 +2088,43 @@ def api_trade_execute(req: ExecuteTradeRequest):
         if opt_type not in ("CE", "PE"):
             raise HTTPException(status_code=400, detail="option_type must be CE or PE.")
 
+        is_market = req.order_type.upper() == "MARKET" or not req.entry_price
         lot_size = int(req.lot_size or cfg.get("nifty_lot_size") or nno.DEFAULT_LOT_SIZE)
         nsei = nno.fetch_nsei_data(rng="5d", interval="5m")
         spot = nsei["spot"]
         feed = get_angel_feed()
         if feed.is_connected():
-            aq = feed.get_spot_ltp("^NSEI")
+            aq = feed.get_spot_ltp("^NSEI", max_age_sec=0.0 if is_market else 3.0)
             if aq and aq.get("ltp") and aq["ltp"] > 0:
                 spot = round(float(aq["ltp"]), 2)
         orb = nno.analyze_nifty_orb(nsei, st)
-        quote = _resolve_option_quote(spot, req.strike, opt_type, expiry_override=req.expiry)
+        quote = _resolve_option_quote(spot, req.strike, opt_type, expiry_override=req.expiry, force_fresh=is_market)
 
-        raw_entry = quote["ltp"] if req.order_type.upper() == "MARKET" or not req.entry_price else float(req.entry_price)
+        raw_entry = float(quote["ltp"]) if is_market else float(req.entry_price)
+        fill_src = quote["source"] if is_market else f"LIMIT ({quote['source']})"
+
+        # Determine SL & Target at actual fill price
+        eff_sl: Optional[float] = float(req.stop_loss)
+        if raw_entry <= eff_sl + nno.OPTION_TICK:
+            # Market price shifted below reference SL: preserve proportional risk pct from idea snapshot
+            ref_e = float(req.idea_entry_mid or req.entry_price or raw_entry)
+            ref_s = float(req.idea_stop_price or req.stop_loss)
+            risk_frac = max(0.15, min(0.35, ((ref_e - ref_s) / ref_e) if ref_e > ref_s > 0 else 0.22))
+            eff_sl = nno.round_option_tick(max(nno.OPTION_TICK, raw_entry * (1.0 - risk_frac)), "down")
+
+        eff_tgt: Optional[float] = None
+        if not req.recalc_target and req.target_price and float(req.target_price) > raw_entry + nno.OPTION_TICK:
+            eff_tgt = float(req.target_price)
+
+        eff_cfg = dict(cfg)
+        eff_cfg["capital_inr"] = min(float(cfg.get("capital_inr", 200000.0)), risk_summary["available_capital"])
+        use_custom_lots = None if req.auto_size else req.lots_or_qty
+
         try:
             sized = nno.size_option_trade(
-                raw_entry, quote["delta"], None, cfg,
-                lot_size=lot_size, custom_sl=req.stop_loss,
-                custom_target=req.target_price, custom_lots=req.lots_or_qty,
+                raw_entry, quote["delta"], None, eff_cfg,
+                lot_size=lot_size, custom_sl=eff_sl,
+                custom_target=eff_tgt, custom_lots=use_custom_lots,
             )
         except nno.OptionsError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1945,6 +2148,9 @@ def api_trade_execute(req: ExecuteTradeRequest):
 
         opened_at = st["now"].strftime("%Y-%m-%d %H:%M:%S IST")
         expiry = req.expiry or quote["expiry"]
+        idea_mid = req.idea_entry_mid if req.idea_entry_mid is not None else req.entry_price
+        slippage_u = round(sized["entry"] - float(idea_mid), 2) if idea_mid else None
+
         conn = nno.get_db()
         try:
             cur = conn.execute(
@@ -1953,8 +2159,12 @@ def api_trade_execute(req: ExecuteTradeRequest):
                     expiry, strike, option_type, lots, lot_size, qty,
                     entry_price, stop_price, target_price,
                     spot_at_entry, spot_trigger, spot_sl, delta_est, iv_est, premium_source,
-                    status, buy_charges, total_charges, risk_inr, opened_at, trade_date, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
+                    status, buy_charges, total_charges, risk_inr, opened_at, trade_date, notes,
+                    idea_entry_low, idea_entry_high, idea_entry_mid,
+                    idea_stop_price, idea_target_price, idea_qty,
+                    idea_expected_profit, idea_expected_loss, idea_source,
+                    stop_mode, fill_source, slippage_inr
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     expiry, int(req.strike), opt_type, sized["lots"], sized["lot_size"], sized["qty"],
@@ -1963,6 +2173,10 @@ def api_trade_execute(req: ExecuteTradeRequest):
                     quote["delta"], quote["iv"], f"UI {req.order_type.upper()} ({quote['source']})",
                     sized["buy_charges"], sized["buy_charges"], sized["expected_max_loss_net"],
                     opened_at, st["today"], req.notes or "",
+                    req.idea_entry_low, req.idea_entry_high, idea_mid,
+                    req.idea_stop_price, req.idea_target_price, req.idea_qty,
+                    req.idea_expected_profit, req.idea_expected_loss, req.idea_source or quote["source"],
+                    req.stop_mode or "or_mid", fill_src, slippage_u,
                 ),
             )
             conn.commit()
@@ -1972,7 +2186,7 @@ def api_trade_execute(req: ExecuteTradeRequest):
 
         msg = (
             f"PAPER OPTION BUY #{tid}: NIFTY {expiry} {req.strike} {opt_type} "
-            f"{sized['lots']}L ({sized['qty']}Q) @ ₹{sized['entry']:.2f} ({quote['source']}) | "
+            f"{sized['lots']}L ({sized['qty']}Q) @ ₹{sized['entry']:.2f} ({fill_src}) | "
             f"SL ₹{sized['stop']:.2f} | TGT ₹{sized['target']:.2f}"
         )
         nno.log_event(msg)
@@ -1987,25 +2201,46 @@ def api_trade_execute(req: ExecuteTradeRequest):
             "entry_price": sized["entry"],
             "stop_loss": sized["stop"],
             "target_price": sized["target"],
-            "price_source": quote["source"],
+            "price_source": fill_src,
             "is_estimated": quote["is_estimated"],
             "capital_required": sized["capital_required"],
             "est_charges": sized["est_charges_rt"],
             "expected_max_loss_net": sized["expected_max_loss_net"],
             "expected_profit_net": sized["expected_profit_net"],
+            "idea_entry_mid": idea_mid,
+            "slippage_per_unit": slippage_u,
             "opened_at": opened_at,
         }
 
     # Equity execution
     sym = npt.normalize_symbol(req.symbol)
-    if req.order_type.upper() == "MARKET" or not req.entry_price:
-        tick = _fetch_fast_tick_quote(sym, "5m")
+    is_market = req.order_type.upper() == "MARKET" or not req.entry_price
+    if is_market:
+        tick = _fetch_fast_tick_quote(sym, "5m", force_fresh=True)
         raw_entry = float(tick["price"])
+        fill_src = tick.get("price_source") or "Yahoo Live"
     else:
         raw_entry = float(req.entry_price)
+        fill_src = "LIMIT"
+
+    eq_tick = npt.nse_tick(raw_entry)
+    eff_sl = float(req.stop_loss)
+    if raw_entry <= eff_sl + eq_tick:
+        ref_e = float(req.idea_entry_mid or req.entry_price or raw_entry)
+        ref_s = float(req.idea_stop_price or req.stop_loss)
+        risk_frac = max(0.002, min(0.03, ((ref_e - ref_s) / ref_e) if ref_e > ref_s > 0 else 0.008))
+        eff_sl = npt.round_to_tick(max(eq_tick, raw_entry * (1.0 - risk_frac)), "down")
+
+    eff_tgt: Optional[float] = None
+    if not req.recalc_target and req.target_price and float(req.target_price) > raw_entry + eq_tick:
+        eff_tgt = float(req.target_price)
+
+    eff_cfg = dict(cfg)
+    eff_cfg["capital_inr"] = min(float(cfg.get("capital_inr", 200000.0)), risk_summary["available_capital"])
+    use_custom_qty = None if req.auto_size else req.lots_or_qty
 
     try:
-        sized = npt.size_trade(raw_entry, req.stop_loss, req.target_price, cfg, custom_qty=req.lots_or_qty)
+        sized = npt.size_trade(raw_entry, eff_sl, eff_tgt, eff_cfg, custom_qty=use_custom_qty)
     except npt.PaperTraderError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -2027,6 +2262,11 @@ def api_trade_execute(req: ExecuteTradeRequest):
         )
 
     opened_at = st["now"].strftime("%Y-%m-%d %H:%M:%S IST")
+    idea_mid = req.idea_entry_mid if req.idea_entry_mid is not None else req.entry_price
+    slippage_u = round(sized["entry"] - float(idea_mid), 2) if idea_mid else None
+    chg_tgt = npt.calculate_round_trip_charges(sized["entry"], sized["target"], sized["qty"], cfg)["total"]
+    exp_profit = round((sized["target"] - sized["entry"]) * sized["qty"] - chg_tgt, 2)
+
     conn = npt.get_db()
     try:
         cur = conn.execute(
@@ -2034,13 +2274,21 @@ def api_trade_execute(req: ExecuteTradeRequest):
             INSERT INTO trades (
                 symbol, side, qty, entry_price, stop_price, target_price,
                 status, buy_charges, total_charges, risk_inr,
-                opened_at, trade_date, notes
-            ) VALUES (?, 'BUY', ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
+                opened_at, trade_date, notes,
+                idea_entry_low, idea_entry_high, idea_entry_mid,
+                idea_stop_price, idea_target_price, idea_qty,
+                idea_expected_profit, idea_expected_loss, idea_source,
+                stop_mode, fill_source, slippage_inr
+            ) VALUES (?, 'BUY', ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sym, sized["qty"], sized["entry"], sized["stop"], sized["target"],
                 sized["buy_charges"], sized["buy_charges"], sized["risk_inr"],
                 opened_at, st["today"], req.notes or "",
+                req.idea_entry_low, req.idea_entry_high, idea_mid,
+                req.idea_stop_price, req.idea_target_price, req.idea_qty,
+                req.idea_expected_profit, req.idea_expected_loss, req.idea_source or fill_src,
+                req.stop_mode or "or_mid", fill_src, slippage_u,
             ),
         )
         conn.commit()
@@ -2048,7 +2296,7 @@ def api_trade_execute(req: ExecuteTradeRequest):
     finally:
         conn.close()
 
-    msg = f"PAPER BUY #{tid}: {sized['qty']} {sym} @ ₹{sized['entry']:.2f} | SL ₹{sized['stop']:.2f} | TGT ₹{sized['target']:.2f}"
+    msg = f"PAPER BUY #{tid}: {sized['qty']} {sym} @ ₹{sized['entry']:.2f} ({fill_src}) | SL ₹{sized['stop']:.2f} | TGT ₹{sized['target']:.2f}"
     npt.log_event(msg)
     npt.send_telegram(cfg, msg)
     return {
@@ -2059,9 +2307,13 @@ def api_trade_execute(req: ExecuteTradeRequest):
         "entry_price": sized["entry"],
         "stop_loss": sized["stop"],
         "target_price": sized["target"],
+        "price_source": fill_src,
         "capital_required": sized["trade_value"],
         "est_charges": sized["est_total_charges"],
         "expected_max_loss_net": sized["risk_inr"],
+        "expected_profit_net": exp_profit,
+        "idea_entry_mid": idea_mid,
+        "slippage_per_unit": slippage_u,
         "opened_at": opened_at,
     }
 

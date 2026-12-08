@@ -792,17 +792,17 @@ class AngelFeed:
             with self._lock:
                 self._last_rest_poll_error = str(exc)
 
-    def _fetch_single_ltp_sync(self, contract: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _fetch_single_ltp_sync(self, contract: Dict[str, Any], force: bool = False) -> Optional[Dict[str, Any]]:
         if not self._refresh_session_if_needed():
             return None
         token = str(contract["token"])
         now_ts = time.time()
         with self._lock:
             cached = self._ticks.get(token)
-            if cached and (now_ts - cached["ts"]) <= 2.5:
+            if (not force) and cached and (now_ts - cached["ts"]) <= 2.5:
                 return dict(cached)
             last_req = self._last_sync_fetch_ts.get(token, 0.0)
-            if now_ts - last_req < 0.8 and cached:
+            if (not force) and now_ts - last_req < 0.8 and cached:
                 return dict(cached)
             self._last_sync_fetch_ts[token] = now_ts
             smart = self._smart
@@ -839,40 +839,43 @@ class AngelFeed:
             return None
         self.subscribe_contract(contract)
         token = str(contract["token"])
+        force = max_age_sec <= 0
         now_ts = time.time()
-        with self._lock:
-            cached = self._ticks.get(token)
-            if cached and (now_ts - cached["ts"]) <= max_age_sec:
-                out = dict(cached)
-                out["age_sec"] = round(now_ts - cached["ts"], 1)
-                return out
-        fetched = self._fetch_single_ltp_sync(contract)
+        if not force:
+            with self._lock:
+                cached = self._ticks.get(token)
+                if cached and (now_ts - cached["ts"]) <= max_age_sec:
+                    out = dict(cached)
+                    out["age_sec"] = round(now_ts - cached["ts"], 1)
+                    return out
+        fetched = self._fetch_single_ltp_sync(contract, force=force)
         if fetched:
             fetched["age_sec"] = round(max(0.0, time.time() - fetched["ts"]), 1)
         return fetched
 
-    def get_spot_ltp(self, symbol: str = "^NSEI") -> Optional[Dict[str, Any]]:
+    def get_spot_ltp(self, symbol: str = "^NSEI", max_age_sec: float = 3.0) -> Optional[Dict[str, Any]]:
         if not self.is_connected():
             return None
         contract = self.lookup_spot_contract(symbol)
-        return self.get_ltp_for_contract(contract)
+        return self.get_ltp_for_contract(contract, max_age_sec=max_age_sec)
 
-    def get_equity_ltp(self, symbol: str) -> Optional[Dict[str, Any]]:
+    def get_equity_ltp(self, symbol: str, max_age_sec: float = 3.0) -> Optional[Dict[str, Any]]:
         if not self.is_connected():
             return None
         contract = self.lookup_equity_contract(symbol)
-        return self.get_ltp_for_contract(contract)
+        return self.get_ltp_for_contract(contract, max_age_sec=max_age_sec)
 
     def get_option_ltp(
         self,
         strike: int,
         option_type: str,
         expiry: Optional[Any] = None,
+        max_age_sec: float = 3.0,
     ) -> Optional[Dict[str, Any]]:
         if not self.is_connected() or expiry is None:
             return None
         contract = self.lookup_option_contract(expiry, strike, option_type)
-        return self.get_ltp_for_contract(contract)
+        return self.get_ltp_for_contract(contract, max_age_sec=max_age_sec)
 
     # ------------------------------------------------------------------
     # Confluence Helpers: Futures VWAP/Volume & Heavyweight Breadth

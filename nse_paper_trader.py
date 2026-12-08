@@ -423,6 +423,23 @@ def get_db(db_path=DB_PATH):
         )
         """
     )
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    for col, col_type in (
+        ("idea_entry_low", "REAL"),
+        ("idea_entry_high", "REAL"),
+        ("idea_entry_mid", "REAL"),
+        ("idea_stop_price", "REAL"),
+        ("idea_target_price", "REAL"),
+        ("idea_qty", "INTEGER"),
+        ("idea_expected_profit", "REAL"),
+        ("idea_expected_loss", "REAL"),
+        ("idea_source", "TEXT"),
+        ("stop_mode", "TEXT"),
+        ("fill_source", "TEXT"),
+        ("slippage_inr", "REAL"),
+    ):
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {col_type}")
     conn.commit()
     return conn
 

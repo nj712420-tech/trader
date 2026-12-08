@@ -203,10 +203,19 @@ export default function TradeIdeasPanel({
               <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-md border border-[#1E2636] bg-[#121722] p-2 text-[11px] font-mono-num">
                 <div>
                   <div className="text-[10px] text-slate-400">
-                    Entry {idea.is_estimated ? '(EST)' : ''}
+                    Entry Range {idea.is_estimated ? '(EST)' : ''}
                   </div>
-                  <div className={`font-semibold ${idea.is_estimated ? 'text-amber-300' : 'text-sky-300'}`}>
-                    {formatINR(idea.entry_price)}
+                  <div className={`font-semibold leading-tight ${idea.is_estimated ? 'text-amber-300' : 'text-sky-300'}`}>
+                    {idea.entry_range_low != null && idea.entry_range_high != null ? (
+                      <>
+                        <span>{formatINR(idea.entry_range_low)}–{formatINR(idea.entry_range_high)}</span>
+                        <div className="text-[9px] text-slate-500 font-normal">
+                          Ref {formatINR(idea.entry_price)}
+                        </div>
+                      </>
+                    ) : (
+                      formatINR(idea.entry_price)
+                    )}
                   </div>
                 </div>
                 <div>

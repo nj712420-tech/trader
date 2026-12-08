@@ -4,6 +4,7 @@ import TradingChart from './components/TradingChart'
 import TradeIdeasPanel from './components/TradeIdeasPanel'
 import OrderTicketModal from './components/OrderTicketModal'
 import PositionsLedger from './components/PositionsLedger'
+import TradeDetailModal from './components/TradeDetailModal'
 
 async function fetchJSON(url, opts) {
   const res = await fetch(url, opts)
@@ -44,6 +45,7 @@ export default function App() {
   const [countdownSec, setCountdownSec] = useState(300)
 
   const [selectedIdea, setSelectedIdea] = useState(null)
+  const [selectedTradeRef, setSelectedTradeRef] = useState(null)
   const [ticketSubmitting, setTicketSubmitting] = useState(false)
   const [ticketError, setTicketError] = useState(null)
   const [toast, setToast] = useState(null)
@@ -266,7 +268,14 @@ export default function App() {
         body: JSON.stringify(payload),
       })
       setSelectedIdea(null)
-      showToast(`Executed Paper Trade #${res.id}: ${res.contract} @ ₹${res.entry_price}`, 'success')
+      const slipTxt =
+        res.slippage_per_unit != null
+          ? ` • vs Idea ${res.slippage_per_unit >= 0 ? '+' : ''}₹${res.slippage_per_unit}`
+          : ''
+      showToast(
+        `Filled #${res.id}: ${res.qty} ${res.contract} @ ₹${res.entry_price} (${res.price_source || 'LIVE'})${slipTxt}`,
+        'success'
+      )
       await Promise.all([runLiveTick(), loadChart()])
     } catch (err) {
       setTicketError(err.message)
@@ -389,6 +398,7 @@ export default function App() {
           onSyncLtp={handleSyncLtp}
           onCheckExits={handleCheckExits}
           onRefreshPnl={() => runLiveTick()}
+          onSelectTrade={(t) => setSelectedTradeRef({ id: t.id, mode: t.mode })}
           monitorLoading={monitorLoading}
         />
       </main>
@@ -401,6 +411,18 @@ export default function App() {
         onSyncLtp={handleSyncLtp}
         submitting={ticketSubmitting}
         error={ticketError}
+      />
+
+      <TradeDetailModal
+        trade={
+          selectedTradeRef
+            ? [...(pnlData?.open_trades || []), ...(pnlData?.closed_trades || [])].find(
+                (t) => t.id === selectedTradeRef.id && t.mode === selectedTradeRef.mode
+              ) || null
+            : null
+        }
+        onClose={() => setSelectedTradeRef(null)}
+        onCloseTrade={handleCloseTrade}
       />
     </div>
   )

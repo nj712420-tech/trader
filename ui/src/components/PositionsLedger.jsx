@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Check, CheckCircle2, FileText, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
+import { Check, CheckCircle2, Eye, FileText, RefreshCw, ShieldCheck, XCircle } from 'lucide-react'
 import { formatINR } from '../utils/format'
 
 export default function PositionsLedger({
@@ -8,6 +8,7 @@ export default function PositionsLedger({
   onSyncLtp,
   onCheckExits,
   onRefreshPnl,
+  onSelectTrade,
   monitorLoading,
 }) {
   const [tab, setTab] = useState('open')
@@ -122,10 +123,25 @@ export default function PositionsLedger({
                   const key = `${t.mode}-${t.id}`
                   const customPx = customExitByKey[key] ?? ''
                   return (
-                    <tr key={key} className="hover:bg-[#0B0E14]/50">
+                    <tr
+                      key={key}
+                      onClick={() => onSelectTrade && onSelectTrade(t)}
+                      className="hover:bg-[#0B0E14]/60 cursor-pointer transition"
+                      title="Click to inspect full Idea vs Actual Trade Details"
+                    >
                       <td className="px-4 py-2 font-sans">
-                        <div className="font-semibold text-slate-100">#{t.id} {t.contract}</div>
-                        <div className="text-[10px] text-slate-500">{t.opened_at}</div>
+                        <div className="font-semibold text-slate-100 flex items-center gap-1.5">
+                          <span>#{t.id} {t.contract}</span>
+                          <Eye className="h-3 w-3 text-slate-500" />
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {t.opened_at}
+                          {t.slippage_per_unit != null && (
+                            <span className="ml-1.5 text-slate-400">
+                              • Fill vs Idea {t.slippage_per_unit >= 0 ? '+' : ''}₹{t.slippage_per_unit}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-2 uppercase text-[10px] text-sky-300">{t.mode}</td>
                       <td className="px-3 py-2 text-right text-slate-200">
@@ -158,8 +174,17 @@ export default function PositionsLedger({
                       >
                         {formatINR(t.unrealized_net_pnl, true)}
                       </td>
-                      <td className="px-4 py-2 text-right">
+                      <td className="px-4 py-2 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onSelectTrade && onSelectTrade(t)}
+                            title="View Full Trade Comparison"
+                            className="inline-flex items-center gap-1 rounded border border-[#1E2636] bg-[#0B0E14] hover:border-sky-500/50 px-2 py-1 text-[11px] font-sans text-slate-300 hover:text-sky-300 transition cursor-pointer"
+                          >
+                            <Eye className="h-3 w-3" />
+                            Details
+                          </button>
                           <input
                             type="number"
                             step="0.05"
@@ -231,9 +256,17 @@ export default function PositionsLedger({
                 </tr>
               ) : (
                 closedTrades.map((t) => (
-                  <tr key={`${t.mode}-${t.id}`} className="hover:bg-[#0B0E14]/50">
+                  <tr
+                    key={`${t.mode}-${t.id}`}
+                    onClick={() => onSelectTrade && onSelectTrade(t)}
+                    className="hover:bg-[#0B0E14]/60 cursor-pointer transition"
+                    title="Click to inspect full Idea vs Actual Trade Details"
+                  >
                     <td className="px-4 py-2 font-sans">
-                      <div className="font-semibold text-slate-100">#{t.id} {t.contract}</div>
+                      <div className="font-semibold text-slate-100 flex items-center gap-1.5">
+                        <span>#{t.id} {t.contract}</span>
+                        <Eye className="h-3 w-3 text-slate-500" />
+                      </div>
                       <div className="text-[10px] text-slate-500">{t.closed_at}</div>
                     </td>
                     <td className="px-3 py-2">
