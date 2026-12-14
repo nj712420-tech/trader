@@ -147,8 +147,45 @@ export default function OrderTicketModal({
     }
   }
 
+  const gateReasons = () => {
+    const out = []
+    const c = idea?.confluence
+    const tm = idea?.time_machine
+    if (c && c.score != null && Number(c.score) < 60) out.push(`Confluence score ${c.score} (<60, ${c.rating || 'SKIP'})`)
+    if (tm && String(tm.verdict || '').toUpperCase() === 'LOW_ODDS') out.push('Time Machine: LOW ODDS')
+    if (c && c.vwap_veto) out.push('VWAP veto active')
+    if (c && Array.isArray(c.warnings) && c.warnings.includes('WAIT_5M_EMA_RECLAIM')) out.push('Spot is on the wrong side of 5m EMA-20 (wait for reclaim)')
+    if (c && Array.isArray(c.warnings) && c.warnings.includes('ZERO_DTE_THETA')) out.push('Expiry-day theta risk (delta < 0.50)')
+    return out
+  }
+
+  const buildSnapshot = () => ({
+    idea_id: idea?.id,
+    title: idea?.title,
+    status: idea?.status,
+    captured_at: new Date().toISOString(),
+    spot_price: idea?.spot_price,
+    delta: idea?.delta,
+    expiry: idea?.expiry,
+    source: idea?.source,
+    is_estimated: idea?.is_estimated,
+    stop_mode: stopMode,
+    stop_alt_meta: idea?.stop_alt_meta?.[stopMode] ?? null,
+    confluence: idea?.confluence ?? null,
+    time_machine: idea?.time_machine ?? null,
+  })
+
   const handleSubmit = (e) => {
     e.preventDefault()
+    const _reasons = gateReasons()
+    // Only ask when a gating reason exists in the data, but *only* for blocking-style reasons
+    const _needsConfirm = _reasons.some((r) => /score|LOW ODDS|VWAP/.test(r))
+    let _overrideAck = false
+    if (_needsConfirm) {
+      const ok = window.confirm(`Warnings on this setup:\n\n- ${_reasons.join('\n- ')}\n\nPlace the paper trade anyway?`)
+      if (!ok) return
+      _overrideAck = true
+    }
     onExecute({
       mode: idea.mode,
       symbol: idea.symbol,
@@ -174,6 +211,8 @@ export default function OrderTicketModal({
       idea_expected_loss: idea.expected_max_loss_net,
       idea_source: idea.source,
       force: forceAfterHours,
+      idea_snapshot: buildSnapshot(),
+      override_ack: _overrideAck,
       notes: `UI ${orderType} [${stopMode.toUpperCase()}${autoSize ? '·AUTO' : ''}] ticket`,
     })
   }
@@ -345,11 +384,13 @@ export default function OrderTicketModal({
                   { key: 'or_low', label: isOptions && idea.option_type === 'PE' ? 'OR High' : 'OR Low' },
                 ].map((opt) => {
                   const val = idea.stop_alternatives?.[opt.key]
+                  const meta = idea.stop_alt_meta?.[opt.key]
                   return (
                     <button
                       key={opt.key}
                       type="button"
-                      disabled={val == null}
+                      title={meta?.capped ? `Capped by max-loss: structural SL ₹${meta.desired_stop}, effective spot move ~${meta.effective_spot_move} pts` : undefined}
+                      disabled={val == null || meta?.unaffordable === true}
                       onClick={() => applyStopMode(opt.key)}
                       className={`py-1 text-[11px] font-medium rounded-md transition cursor-pointer ${
                         stopMode === opt.key
@@ -357,11 +398,26 @@ export default function OrderTicketModal({
                           : 'text-slate-400 hover:text-slate-200 disabled:opacity-40'
                       }`}
                     >
-                      {opt.label} {val != null ? `(₹${val})` : ''}
+                      {opt.label} {val != null && !meta?.unaffordable ? `(₹${val})` : ''}{meta?.capped ? ' ⚠' : ''}
                     </button>
                   )
                 })}
               </div>
+              {(() => {
+                const m = idea.stop_alt_meta?.[stopMode]
+                if (!m) return null
+                if (m.unaffordable) {
+                  return <p className="mt-1 text-[10px] text-amber-400">This stop mode does not fit your max-loss limit.</p>
+                }
+                if (m.capped) {
+                  return (
+                    <p className="mt-1 text-[10px] text-amber-400">
+                      Max-loss cap tightened this stop: structural SL ₹{m.desired_stop} → ₹{m.stop}. Spot only has ~{m.effective_spot_move} pts room (structural {m.structural_spot_move} pts).
+                    </p>
+                  )
+                }
+                return null
+              })()}
             </div>
           )}
 

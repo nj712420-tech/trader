@@ -192,6 +192,10 @@ def evaluate_confluence(
     equity_vwap: Optional[float] = None,
     equity_vol_ratio: Optional[float] = None,
     now_dt: Optional[datetime.datetime] = None,
+    spot_trigger: Optional[float] = None,
+    is_expiry_day: bool = False,
+    option_delta: Optional[float] = None,
+    ema20_5m: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate all 5 Confluence checks and return structured scoring, veto status,
@@ -221,6 +225,43 @@ def evaluate_confluence(
     else:
         pts_orb = 0
     breakdown["orb_settle"] = pts_orb
+
+    # FIX 3: 5m EMA-20 Pullback Guard
+    # If spot is below 5m EMA-20 (CE) or above (PE), penalise Score 1
+    # and surface WAIT_5M_EMA_RECLAIM warning with reclaim level for UI
+    _ema20_5m_val = None
+    _ema20_5m_aligned = True
+    if ema20_5m is not None:
+        # Caller-supplied closed-bar EMA (same value the UI headline shows)
+        _ema20_5m_val = round(float(ema20_5m), 2)
+    elif bars_5m and len(bars_5m) >= 20:
+        _closes_5m = [
+            float(b["c"] if "c" in b else b["close"])
+            for b in bars_5m
+            if ("c" in b or "close" in b) and (b.get("c") if "c" in b else b.get("close")) is not None
+        ]
+        if len(_closes_5m) >= 20:
+            _ema20_5m_raw = nno.compute_ema(_closes_5m, period=20)
+            if _ema20_5m_raw is not None:
+                _ema20_5m_val = round(_ema20_5m_raw, 2)
+    if _ema20_5m_val is not None:
+        _ema20_5m_aligned = (
+            float(spot_price) >= _ema20_5m_val if bull
+            else float(spot_price) <= _ema20_5m_val
+        )
+    if not _ema20_5m_aligned and _ema20_5m_val is not None:
+        warnings.append("WAIT_5M_EMA_RECLAIM")
+        pts_orb = max(0, pts_orb - 4)   # 20→16 or 12→8
+        breakdown["orb_settle"] = pts_orb
+        # Reclaim level = higher of OR trigger and EMA-20 (for CE)
+        if spot_trigger is not None:
+            _reclaim = (
+                max(float(spot_trigger), _ema20_5m_val) if bull
+                else min(float(spot_trigger), _ema20_5m_val)
+            )
+        else:
+            _reclaim = _ema20_5m_val
+        warnings.append(f"EMA20_5M_RECLAIM_AT:{round(_reclaim, 2)}")
 
     # ------------------------------------------------------------------
     # Check 1: Nifty Futures VWAP & Volume (+25 max, HARD VETO)
@@ -331,7 +372,18 @@ def evaluate_confluence(
     # ------------------------------------------------------------------
     # Check 5: Weighted Confluence Score (0-100) + Hard VWAP Veto Cap <= 49
     # ------------------------------------------------------------------
-    raw_score = min(100, sum(breakdown.values()))
+    # FIX 4: 0-DTE Expiry Day Theta Penalty
+    # After 11:30 IST on expiry day, ATM/OTM options (delta < 0.50)
+    # get -6 penalty so safer ITM strikes rank higher automatically
+    _zero_dte_penalty = 0
+    if is_expiry_day and now_dt is not None and option_delta is not None:
+        _now_ist = now_dt.astimezone(IST) if now_dt.tzinfo is not None else now_dt
+        _cutoff = _now_ist.replace(hour=11, minute=30, second=0, microsecond=0)
+        if _now_ist >= _cutoff and abs(float(option_delta)) < 0.50:
+            _zero_dte_penalty = 6
+            warnings.append("ZERO_DTE_THETA")
+
+    raw_score = max(0, min(100, sum(breakdown.values()) - _zero_dte_penalty))
     final_score = min(49, raw_score) if vwap_veto else raw_score
 
     if vwap_veto:

@@ -126,6 +126,8 @@ class ExecuteTradeRequest(BaseModel):
     idea_source: Optional[str] = None
     notes: Optional[str] = ""
     force: bool = False
+    idea_snapshot: Optional[Dict[str, Any]] = None
+    override_ack: bool = False
 
 
 class CloseTradeRequest(BaseModel):
@@ -766,6 +768,80 @@ def _read_recent_logs(limit: int = 50) -> List[str]:
     return lines[:limit]
 
 
+GATE_MIN_SCORE = 60
+
+
+def _gate_flags(snapshot):
+    """Soft-gate reasons. These never block a trade; they only trigger a UI confirm and a journal flag."""
+    flags = []
+    if not isinstance(snapshot, dict):
+        return flags
+    conf = snapshot.get("confluence") or {}
+    tm = snapshot.get("time_machine") or {}
+    try:
+        if conf.get("score") is not None and float(conf["score"]) < GATE_MIN_SCORE:
+            flags.append("LOW_SCORE")
+    except (TypeError, ValueError):
+        pass
+    if str(tm.get("verdict") or "").upper() == "LOW_ODDS":
+        flags.append("TM_LOW_ODDS")
+    if conf.get("vwap_veto"):
+        flags.append("VWAP_VETO")
+    return flags
+
+
+def _save_entry_snapshot(conn, table, trade_id, snapshot, override_ack):
+    """Attach confluence/Time-Machine snapshot to an already-inserted trade row.
+    Adds the columns lazily (no edits needed in nno / npt modules)."""
+    if table not in ("option_trades", "trades") or trade_id is None:
+        return
+    cur = conn.cursor()
+    cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, ddl in (("entry_snapshot", "TEXT"), ("gate_flags", "TEXT"), ("override_taken", "INTEGER DEFAULT 0")):
+        if col not in cols:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    flags = _gate_flags(snapshot)
+    override = 1 if (flags and override_ack) else 0
+    cur.execute(
+        f"UPDATE {table} SET entry_snapshot=?, gate_flags=?, override_taken=? WHERE id=?",
+        (json.dumps(snapshot, default=str), json.dumps(flags), override, trade_id),
+    )
+    conn.commit()
+
+
+def _is_expiry_today(expiry_str, now_dt) -> bool:
+    """Holiday-safe: compare the quote's actual expiry date with today (IST)."""
+    if not expiry_str or now_dt is None:
+        return False
+    try:
+        return nno.parse_nse_expiry_date(expiry_str) == now_dt.date()
+    except Exception:
+        return False
+
+
+def _stop_alt_meta(entry, delta, spot_move, final_stop, lot_size):
+    """Explain whether an option stop was cut tighter than its structural level
+    by the max-loss cap in nno.size_option_trade. Mirrors size_option_trade's
+    default (non-custom_sl) clamp: delta clamped 0.35-0.75, premium band 18%-30%."""
+    entry = float(entry)
+    final_stop = float(final_stop)
+    abs_delta = max(0.35, min(0.75, abs(float(delta or 0.50))))
+    raw_pts = float(spot_move) * abs_delta
+    desired_pts = max(entry * 0.18, min(entry * 0.30, raw_pts))
+    desired_stop = nno.round_option_tick(max(nno.OPTION_TICK, entry - desired_pts), "down")
+    capped = final_stop > desired_stop + 1e-9
+    return {
+        "stop": round(final_stop, 2),
+        "desired_stop": round(desired_stop, 2),
+        "capped": bool(capped),
+        "desired_risk_inr_1lot": round((entry - desired_stop) * lot_size, 2),
+        "final_risk_inr_1lot": round((entry - final_stop) * lot_size, 2),
+        "structural_spot_move": round(float(spot_move), 2),
+        "effective_spot_move": round((entry - final_stop) / abs_delta, 2),
+        "unaffordable": False,
+    }
+
+
 def _make_option_idea(
     idea_id: str,
     status: str,
@@ -785,6 +861,7 @@ def _make_option_idea(
     futures_data: Optional[Dict[str, Any]] = None,
     market_snapshot: Optional[Dict[str, Any]] = None,
     now_dt: Optional[datetime.datetime] = None,
+    ema20_5m: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     strike = nno.select_strike(spot_ref, opt_type, mode=strike_mode)
     quote = _resolve_option_quote(spot_ref, strike, opt_type)
@@ -805,6 +882,10 @@ def _make_option_idea(
         "or_low": sized["stop"],
         "atr14": sized["stop"],
     }
+    # FIX 2 COMPLETION: per-mode explanation of max-loss capping
+    stop_alt_meta: Dict[str, Any] = {
+        "or_mid": _stop_alt_meta(sized["entry"], quote["delta"], spot_move_sl, sized["stop"], lot_size),
+    }
     spot_atr14 = (spot_stop_info or {}).get("atr14")
     if spot_stop_info:
         alts_spot = spot_stop_info.get("stop_alternatives") or {}
@@ -813,15 +894,46 @@ def _make_option_idea(
             if s_spot is not None:
                 m_move = max(abs(spot_ref - float(s_spot)), min_spot_move)
                 try:
-                    s_alt = nno.size_option_trade(quote["ltp"], quote["delta"], m_move, cfg, lot_size=lot_size)
+                    if mode_k == "atr14":
+                        # FIX 2: ATR-14 gets tighter custom_sl (12%–20% band)
+                        # so it stays distinct from OR-Mid (18%–30% band)
+                        _atr_delta = max(0.35, min(0.75, abs(float(quote["delta"] or 0.50))))
+                        _atr_sl_pts = m_move * _atr_delta
+                        _entry_px = quote["ltp"]
+                        _atr_sl_pts = max(_entry_px * 0.12, min(_entry_px * 0.20, _atr_sl_pts))
+                        _atr_custom_sl = round(_entry_px - _atr_sl_pts, 2)
+                        s_alt = nno.size_option_trade(
+                            quote["ltp"], quote["delta"], m_move, cfg,
+                            lot_size=lot_size, custom_sl=_atr_custom_sl
+                        )
+                    else:
+                        s_alt = nno.size_option_trade(
+                            quote["ltp"], quote["delta"], m_move, cfg, lot_size=lot_size
+                        )
                     stop_alts[mode_k] = s_alt["stop"]
+                    _m = _stop_alt_meta(s_alt["entry"], quote["delta"], m_move, s_alt["stop"], lot_size)
+                    if mode_k == "atr14":
+                        # atr14 uses custom_sl (no max-loss cap path), so it is never "capped"
+                        _m["capped"] = False
+                        _m["desired_stop"] = s_alt["stop"]
+                        _m["desired_risk_inr_1lot"] = _m["final_risk_inr_1lot"]
+                    stop_alt_meta[mode_k] = _m
                 except nno.OptionsError:
-                    pass
+                    # Mode not affordable: stop_alts keeps the primary stop as placeholder,
+                    # so flag it explicitly instead of silently showing a misleading value.
+                    _m = _stop_alt_meta(sized["entry"], quote["delta"], m_move, sized["stop"], lot_size)
+                    _m["unaffordable"] = True
+                    stop_alt_meta[mode_k] = _m
 
     # 60-Day Time Machine odds based on underlying spot projection
     is_ce = opt_type.upper() == "CE"
-    spot_tm_stop = (spot_ref - spot_move_sl) if is_ce else (spot_ref + spot_move_sl)
-    spot_tm_target = (spot_ref + 2.0 * spot_move_sl) if is_ce else (spot_ref - 2.0 * spot_move_sl)
+    # FIX 1: Use option-trade-implied spot move for Time Machine
+    # (not raw OR-Mid distance which inflates odds)
+    _abs_delta_tm = max(0.15, abs(float(quote["delta"] or 0.50)))
+    _option_risk_pts = round(sized["entry"] - sized["stop"], 2)
+    _implied_spot_move = round(_option_risk_pts / _abs_delta_tm, 2)
+    spot_tm_stop = (spot_ref - _implied_spot_move) if is_ce else (spot_ref + _implied_spot_move)
+    spot_tm_target = (spot_ref + 2.0 * _implied_spot_move) if is_ce else (spot_ref - 2.0 * _implied_spot_move)
     tm = ntm.evaluate_trade_odds(
         "^NSEI",
         entry=spot_ref,
@@ -832,6 +944,15 @@ def _make_option_idea(
         replays=ntm.DEFAULT_UI_REPLAYS,
         basis_label="Nifty Spot (^NSEI) 60d",
     )
+
+    # Audit: expose the spot levels that Time Machine actually tested.
+    # Copy first: tm may be a cached dict shared across calls.
+    if isinstance(tm, dict):
+        tm = dict(tm)
+        tm["spot_entry"] = round(float(spot_ref), 2)
+        tm["spot_stop"] = round(float(spot_tm_stop), 2)
+        tm["spot_target"] = round(float(spot_tm_target), 2)
+        tm["implied_spot_move"] = round(float(_implied_spot_move), 2)
 
     mom = momentum or {"vol_confirmed": False, "vol_flag": "WAIT", "vol_label": "Awaiting Breakout"}
     stl = settle_info or {"settle_ok": True, "data_lag_note": None}
@@ -850,6 +971,10 @@ def _make_option_idea(
         futures_data=futures_data,
         market_snapshot=market_snapshot,
         now_dt=now_dt,
+        spot_trigger=spot_trigger,
+        is_expiry_day=_is_expiry_today(quote.get("expiry"), now_dt),
+        option_delta=quote.get("delta"),
+        ema20_5m=ema20_5m,
     )
 
     # Compute realistic expected entry band (for Idea Cards + Ticket comparison)
@@ -882,6 +1007,7 @@ def _make_option_idea(
         "target_price": sized["target"],
         "stop_mode": "or_mid",
         "stop_alternatives": stop_alts,
+        "stop_alt_meta": stop_alt_meta,
         "spread_guard_ok": True,
         "spread_guard_adjusted": spread_adjusted,
         "settle_ok": bool(stl.get("settle_ok", True)),
@@ -960,6 +1086,7 @@ def _build_options_ideas(cfg: Dict[str, Any], strike_mode: str = "atm") -> Dict[
         futures_data=fut_data,
         market_snapshot=mkt_snap,
         now_dt=st["now"],
+        ema20_5m=orb.get("ema20"),
     )
 
     ideas: List[Dict[str, Any]] = []
@@ -2049,6 +2176,11 @@ def api_ideas(
         if refresh and m == "options":
             _fetch_nse_chain_cached(force=True)
         payload = _build_options_ideas(cfg, strike_mode=sm) if m == "options" else _build_equity_ideas(cfg)
+        try:
+            import idea_tracker
+            idea_tracker.record_payload(payload, cfg)
+        except Exception as _e:
+            nno.log_event(f"WARN idea_tracker hook failed: {_e}")
         _IDEAS_CACHE[cache_key] = (now_ts, payload)
         return payload
     except (nno.OptionsError, npt.PaperTraderError) as exc:
@@ -2181,6 +2313,10 @@ def api_trade_execute(req: ExecuteTradeRequest):
             )
             conn.commit()
             tid = cur.lastrowid
+            try:
+                _save_entry_snapshot(conn, "option_trades", tid, req.idea_snapshot, req.override_ack)
+            except Exception as _e:
+                nno.log_event(f"WARN entry snapshot save failed (#{tid}): {_e}")
         finally:
             conn.close()
 
@@ -2293,6 +2429,10 @@ def api_trade_execute(req: ExecuteTradeRequest):
         )
         conn.commit()
         tid = cur.lastrowid
+        try:
+            _save_entry_snapshot(conn, "trades", tid, req.idea_snapshot, req.override_ack)
+        except Exception as _e:
+            npt.log_event(f"WARN entry snapshot save failed (#{tid}): {_e}")
     finally:
         conn.close()
 
